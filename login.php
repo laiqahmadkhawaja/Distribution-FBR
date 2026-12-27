@@ -39,6 +39,7 @@ $pageTitle = 'Sign In — ' . APP_NAME;
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
     <title><?= e($pageTitle) ?></title>
     <!-- Offline Local Bootstrap & Icons -->
     <link rel="stylesheet" href="<?= APP_URL ?>/assets/bootstrap/bootstrap.min.css">
@@ -126,6 +127,12 @@ $pageTitle = 'Sign In — ' . APP_NAME;
             </div>
         </form>
 
+        <div class="text-center mt-4 pt-3 border-top">
+            <small class="text-muted d-block" style="font-size: 0.75rem;">
+                <i class="bi bi-shield-lock me-1 text-success"></i>
+                Private Business ERP Portal &bull; Authorized Staff Only
+            </small>
+        </div>
     </div>
 </div>
 
