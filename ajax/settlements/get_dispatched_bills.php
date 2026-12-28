@@ -20,6 +20,11 @@ if (!has_permission('settlements_create') && !has_permission('settlements_view')
     json_error('Permission denied', 403);
 }
 
+require_once INCLUDES_PATH . '/accounting_functions.php';
+if (function_exists('repair_untouched_settled_invoices')) {
+    repair_untouched_settled_invoices();
+}
+
 $salesmanId    = isset($_GET['salesman_id']) ? (int)$_GET['salesman_id'] : 0;
 $deliveryRunId = isset($_GET['delivery_run_id']) ? (int)$_GET['delivery_run_id'] : 0;
 $loadSheetId   = isset($_GET['load_sheet_id']) ? (int)$_GET['load_sheet_id'] : 0;

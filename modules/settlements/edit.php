@@ -101,6 +101,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $totalCredit   = 0.0;
     $totalReturns  = 0.0;
     $totalDiscount = 0.0;
+    $nonZeroCount  = 0;
 
     foreach ($items as $origItem) {
         $itemId = (int)$origItem['id'];
@@ -119,6 +120,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $discount   = round((float)($origItem['discount_amount'] ?? 0), 2);
         }
 
+        if ($cash <= 0.009 && $credit <= 0.009 && $return <= 0.009 && $discount <= 0.009) {
+            continue;
+        }
+
+        $nonZeroCount++;
         $totalInvoiced = round($totalInvoiced + $billAmount, 2);
         $totalCash     = round($totalCash + $cash, 2);
         $totalCredit   = round($totalCredit + $credit, 2);
@@ -126,10 +132,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $totalDiscount = round($totalDiscount + $discount, 2);
     }
 
+    if ($nonZeroCount === 0) {
+        $errors[] = "At least one bill must have a cash, credit, return, or discount amount greater than zero.";
+    }
+
     $netDifference = round($totalInvoiced - ($totalCash + $totalCredit + $totalReturns + $totalDiscount), 2);
     $status = (abs($netDifference) <= 0.01) ? 'finalized' : 'reconciled';
     $userId = current_user_id();
 
+    if (empty($errors)) {
     try {
         db()->beginTransaction();
 
@@ -139,10 +150,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             SET cash_amount = ?, credit_amount = ?, return_amount = ?, discount_amount = ?, difference_amount = ?, remarks = ?
             WHERE id = ?
         ");
+        $stmtDelItem = db()->prepare("DELETE FROM settlement_items WHERE id = ?");
 
         $stmtUpdInv = db()->prepare("
             UPDATE sales_invoices 
             SET paid_amount = ?, credit_amount = ?, return_amount = ?, settlement_discount = ?, payment_status = ?, updated_at = NOW()
+            WHERE id = ?
+        ");
+        $stmtRevertInv = db()->prepare("
+            UPDATE sales_invoices
+            SET paid_amount = 0.00, credit_amount = 0.00, return_amount = 0.00, settlement_discount = 0.00,
+                status = 'finalized', reconciliation_status = 'pending', payment_status = 'unpaid', updated_at = NOW()
             WHERE id = ?
         ");
 
@@ -157,6 +175,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newReturn = round(max(0.0, (float)($row['return'] ?? 0)), 2);
             $newDiscount = round(max(0.0, (float)($row['discount'] ?? 0)), 2);
             $rowRemarks = sanitize_input($row['remarks'] ?? '');
+
+            if ($newCash <= 0.009 && $newCredit <= 0.009 && $newReturn <= 0.009 && $newDiscount <= 0.009) {
+                $stmtDelItem->execute([$itemId]);
+                $stmtRevertInv->execute([(int)$origItem['invoice_id']]);
+                continue;
+            }
+
             $rowDiff = round($billAmt - ($newCash + $newCredit + $newReturn + $newDiscount), 2);
 
             // Update item row
@@ -178,12 +203,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // 2. Update settlement header
         $stmtUpdHeader = db()->prepare("
             UPDATE settlements 
-            SET total_cash_received = ?, total_credit_given = ?, total_returns_amount = ?, total_discount_allowed = ?,
+            SET total_invoices_amount = ?, total_cash_received = ?, total_credit_given = ?, total_returns_amount = ?, total_discount_allowed = ?,
                 difference_amount = ?, status = ?, remarks = ?, updated_at = NOW()
             WHERE id = ?
         ");
         $stmtUpdHeader->execute([
-            $totalCash, $totalCredit, $totalReturns, $totalDiscount, $netDifference, $status, $remarks, $id
+            $totalInvoiced, $totalCash, $totalCredit, $totalReturns, $totalDiscount, $netDifference, $status, $remarks, $id
         ]);
 
         // 3. Update cash_submissions amount & account
@@ -193,10 +218,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             WHERE settlement_id = ?
         ")->execute([$totalCash, $cashDepositAcc, $id]);
 
-        // Ensure Delivery Run and Load Sheet status are synced
+        // Ensure Delivery Run and Load Sheet status match actual pending bill counts
         if (!empty($settlement['delivery_run_id'])) {
-            db()->prepare("UPDATE delivery_runs SET status = 'completed', updated_at = NOW() WHERE id = ?")
-                ->execute([(int)$settlement['delivery_run_id']]);
+            $runIdChk = (int)$settlement['delivery_run_id'];
+            $pendingRun = (int)db_fetch_val("
+                SELECT COUNT(*) FROM delivery_run_bills drb
+                JOIN sales_invoices si ON drb.invoice_id = si.id
+                WHERE drb.delivery_run_id = ? AND si.status NOT IN ('cancelled', 'settled')
+            ", [$runIdChk]);
+            db()->prepare("UPDATE delivery_runs SET status = ?, updated_at = NOW() WHERE id = ? AND status != 'cancelled'")
+                ->execute([$pendingRun === 0 ? 'completed' : 'assigned', $runIdChk]);
         }
         $lsId = $settlement['load_sheet_id'];
         if (!$lsId && !empty($settlement['delivery_run_id'])) {
@@ -206,8 +237,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
         if ($lsId) {
-            db()->prepare("UPDATE load_sheets SET status = 'returned_closed', updated_at = NOW() WHERE id = ?")
-                ->execute([(int)$lsId]);
+            $pendingLs = (int)db_fetch_val("
+                SELECT COUNT(*) FROM sales_invoices
+                WHERE load_sheet_id = ? AND status NOT IN ('cancelled', 'settled')
+            ", [(int)$lsId]);
+            db()->prepare("UPDATE load_sheets SET status = ?, updated_at = NOW() WHERE id = ?")
+                ->execute([$pendingLs === 0 ? 'returned_closed' : 'issued', (int)$lsId]);
         }
 
         // 4. Reverse all existing journal entries for this settlement and re-post balanced entry
@@ -319,6 +354,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         db()->rollBack();
         error_log("Error updating settlement: " . $e->getMessage());
         $errors[] = "Error updating settlement: " . $e->getMessage();
+    }
     }
 }
 

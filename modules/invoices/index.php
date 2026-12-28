@@ -13,6 +13,13 @@ require_once INCLUDES_PATH . '/accounting_functions.php';
 require_login();
 require_permission('invoices_view');
 
+if (function_exists('repair_untouched_settled_invoices')) {
+    repair_untouched_settled_invoices();
+}
+if (function_exists('repair_cancelled_bill_loaded_orders')) {
+    repair_cancelled_bill_loaded_orders();
+}
+
 $pageTitle = 'Sales Invoices & Bills';
 $activeMenu = 'invoices';
 $breadcrumbs = [
@@ -188,7 +195,7 @@ $invoices = db_fetch_all("
         inv.reconciliation_status,
         inv.payment_status,
         inv.created_at,
-        (SELECT COUNT(*) FROM settlement_items si_chk JOIN settlements st_chk ON st_chk.id = si_chk.settlement_id WHERE si_chk.invoice_id = inv.id AND COALESCE(st_chk.remarks, '') NOT LIKE 'Direct Settlement%') as settled_item_cnt,
+        (SELECT COUNT(*) FROM settlement_items si_chk JOIN settlements st_chk ON st_chk.id = si_chk.settlement_id WHERE si_chk.invoice_id = inv.id AND COALESCE(st_chk.remarks, '') NOT LIKE 'Direct Settlement%' AND (si_chk.cash_amount > 0.009 OR si_chk.credit_amount > 0.009 OR si_chk.return_amount > 0.009 OR COALESCE(si_chk.discount_amount, 0) > 0.009)) as settled_item_cnt,
         (
             EXISTS (
                 SELECT 1
@@ -233,6 +240,33 @@ $invoices = db_fetch_all("
 $customers = db_fetch_all("SELECT id, shop_name FROM customers WHERE is_deleted = 0 ORDER BY shop_name ASC");
 $bookers   = db_fetch_all("SELECT id, booker_name FROM bookers WHERE is_active = 1 ORDER BY booker_name ASC");
 $salesmen  = db_fetch_all("SELECT id, salesman_name FROM salesmen WHERE is_active = 1 ORDER BY salesman_name ASC");
+
+$selectedBookerLabel = 'All Bookers';
+foreach ($bookers as $bOpt) {
+    if ((int)$bOpt['id'] === $bookerId) {
+        $selectedBookerLabel = (string)$bOpt['booker_name'];
+        break;
+    }
+}
+$selectedCustomerLabel = 'All Customers';
+foreach ($customers as $cOpt) {
+    if ((int)$cOpt['id'] === $customerId) {
+        $selectedCustomerLabel = (string)$cOpt['shop_name'];
+        break;
+    }
+}
+$regNetTotal    = 0.0;
+$regCashTotal   = 0.0;
+$regCreditTotal = 0.0;
+foreach ($invoices as $invRow) {
+    if (($invRow['status'] ?? '') === 'cancelled' && $status !== 'cancelled') {
+        // Totals row excludes cancelled bills unless explicitly filtering for cancelled bills
+        continue;
+    }
+    $regNetTotal    += (float)$invRow['net_amount'];
+    $regCashTotal   += (float)$invRow['paid_amount'];
+    $regCreditTotal += (float)$invRow['credit_amount'];
+}
 $liquidAccounts = db_fetch_all("
     SELECT id, account_code, account_name, sub_type
     FROM accounts
@@ -249,7 +283,7 @@ require_once INCLUDES_PATH . '/topbar.php';
 <div class="content-wrapper">
     <div class="container-fluid">
         <!-- Page Title & Header Actions -->
-        <div class="d-flex justify-content-between align-items-center mb-4">
+        <div class="d-flex justify-content-between align-items-center mb-4 no-print">
             <div>
                 <h4 class="mb-1 text-navy fw-bold">
                     <i class="bi bi-receipt me-2"></i>Sales Invoices & Bills
@@ -259,6 +293,9 @@ require_once INCLUDES_PATH . '/topbar.php';
             <div class="d-flex gap-2">
                 <button type="button" id="btnBatchPrintSelected" class="btn btn-success fw-bold shadow-sm" onclick="batchPrintSelected()" style="display: none;">
                     <i class="bi bi-printer-fill me-1"></i> Print Selected (<span id="selectedCountSpan">0</span> Bills)
+                </button>
+                <button type="button" class="btn btn-outline-dark shadow-sm" onclick="printInvoicesRegister()" title="Print Filtered Bills Register (Ctrl+P)">
+                    <i class="bi bi-printer-fill me-1"></i> Print Register
                 </button>
                 <a href="batch_print.php?date=<?= urlencode($startDate) ?>" target="_blank" class="btn btn-outline-primary shadow-sm" title="Batch Print Bills for Selected Date">
                     <i class="bi bi-printer me-1"></i> Batch Print Date
@@ -275,7 +312,7 @@ require_once INCLUDES_PATH . '/topbar.php';
         </div>
 
         <!-- Metric Cards -->
-        <div class="row g-3 mb-4">
+        <div class="row g-3 mb-4 no-print">
             <div class="col-sm-6 col-xl-3">
                 <div class="card border-0 shadow-sm h-100 border-start border-primary border-4">
                     <div class="card-body">
@@ -320,7 +357,7 @@ require_once INCLUDES_PATH . '/topbar.php';
         </div>
 
         <!-- Filter Card -->
-        <div class="card border-0 shadow-sm mb-4">
+        <div class="card border-0 shadow-sm mb-4 no-print">
             <div class="card-body">
                 <form method="GET" action="index.php" id="invoiceFilterForm" class="row g-2 align-items-end">
                     <input type="hidden" name="credit_only" id="creditOnlyInput" value="<?= $creditOnly ? '1' : '' ?>">
@@ -376,9 +413,31 @@ require_once INCLUDES_PATH . '/topbar.php';
             </div>
         </div>
 
+        <!-- Print-Only Formal Excel Register Header -->
+        <div class="d-none d-print-block mb-2 pb-1 border-bottom border-dark">
+            <div class="d-flex justify-content-between align-items-end">
+                <div>
+                    <div class="fw-bold text-uppercase" style="font-size: 14px; letter-spacing: 0.4px;"><?= htmlspecialchars(CLIENT_NAME) ?></div>
+                    <div class="fw-bold text-uppercase" style="font-size: 11px;">
+                        <?= $creditOnly ? 'CREDIT BILLS REGISTER (SALES INVOICES)' : 'SALES INVOICES & BILLS REGISTER' ?>
+                    </div>
+                </div>
+                <div class="text-end" style="font-size: 9px;">
+                    <div><strong>Period:</strong> <?= htmlspecialchars(date('d-M-Y', strtotime($startDate))) ?> to <?= htmlspecialchars(date('d-M-Y', strtotime($endDate))) ?></div>
+                    <div>
+                        <strong>Booker:</strong> <?= htmlspecialchars($selectedBookerLabel) ?>
+                        <?php if ($customerId > 0): ?> | <strong>Customer:</strong> <?= htmlspecialchars($selectedCustomerLabel) ?><?php endif; ?>
+                        <?php if ($status !== ''): ?> | <strong>Status:</strong> <?= htmlspecialchars(ucfirst($status)) ?><?php endif; ?>
+                        <?php if ($creditOnly): ?> | <strong>Filter:</strong> Credit Bills Only<?php endif; ?>
+                    </div>
+                    <div><strong>Bills:</strong> <span id="printBillsCount"><?= count($invoices) ?></span> | <strong>Printed:</strong> <?= date('d-M-Y h:i A') ?></div>
+                </div>
+            </div>
+        </div>
+
         <!-- Invoices Table -->
-        <div class="card border-0 shadow-sm">
-            <div class="card-header bg-white py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div class="card border-0 shadow-sm inv-register-card">
+            <div class="card-header bg-white py-3 d-flex flex-wrap justify-content-between align-items-center gap-2 no-print">
                 <span class="fw-bold text-navy">
                     <i class="bi bi-receipt-cutoff me-1"></i> Sales Bills (<?= number_format($totalRows) ?>)
                     <?php if ($creditOnly): ?>
@@ -397,10 +456,10 @@ require_once INCLUDES_PATH . '/topbar.php';
             </div>
             <div class="card-body p-0">
                 <div class="table-responsive">
-                    <table class="table table-hover align-middle mb-0 dms-datatable">
+                    <table id="invoicesRegisterTable" class="table table-hover align-middle mb-0 dms-datatable">
                         <thead class="table-light text-muted small text-uppercase">
                             <tr>
-                                <th style="width: 36px;" class="ps-3 text-center" data-orderable="false">
+                                <th style="width: 36px;" class="ps-3 text-center no-print" data-orderable="false">
                                     <input type="checkbox" id="selectAllBills" class="form-check-input" onclick="toggleSelectAllBills(this)" title="Select All">
                                 </th>
                                 <th class="ps-2">Bill #</th>
@@ -413,7 +472,7 @@ require_once INCLUDES_PATH . '/topbar.php';
                                 <th class="text-end" data-dt-type="number">Cash</th>
                                 <th class="text-end" data-dt-type="number">Credit</th>
                                 <th class="text-center status-col d-none">Status</th>
-                                <th class="text-end pe-3" data-orderable="false">Actions</th>
+                                <th class="text-end pe-3 no-print" data-orderable="false">Actions</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -426,8 +485,8 @@ require_once INCLUDES_PATH . '/topbar.php';
                                 </tr>
                             <?php else: ?>
                                 <?php foreach ($invoices as $inv): ?>
-                                    <tr>
-                                        <td class="ps-3 text-center">
+                                    <tr data-status="<?= htmlspecialchars($inv['status']) ?>">
+                                        <td class="ps-3 text-center no-print">
                                             <?php if ($inv['status'] !== 'cancelled'): ?>
                                                 <input type="checkbox" name="selected_invoices[]" value="<?= $inv['id'] ?>" class="form-check-input bill-select-cb" onchange="updateSelectedCount()">
                                             <?php endif; ?>
@@ -464,14 +523,15 @@ require_once INCLUDES_PATH . '/topbar.php';
                                                 <span class="badge bg-danger"><?= htmlspecialchars($inv['status']) ?></span>
                                             <?php endif; ?>
                                         </td>
-                                        <td class="text-end pe-3">
+                                        <td class="text-end pe-3 no-print">
                                             <?php
                                                 $invNetAmt        = round((float)$inv['net_amount'], 2);
                                                 $invPaidAmt       = round((float)$inv['paid_amount'], 2);
                                                 $invReturnAmt     = round((float)$inv['return_amount'], 2);
                                                 $invDiscAmt       = round((float)($inv['settlement_discount'] ?? 0), 2);
                                                 $invRemBal        = max(0.00, round($invNetAmt - $invPaidAmt - $invReturnAmt - $invDiscAmt, 2));
-                                                $wasSettledBefore = ($inv['status'] === 'settled' || $inv['reconciliation_status'] === 'settled' || (int)($inv['settled_item_cnt'] ?? 0) > 0 || $invPaidAmt > 0.009 || $invDiscAmt > 0.009);
+                                                $isEffSettled     = is_invoice_effectively_settled($inv);
+                                                $wasSettledBefore = ($isEffSettled || (int)($inv['settled_item_cnt'] ?? 0) > 0 || $invPaidAmt > 0.009 || $invDiscAmt > 0.009);
                                                 $canDirectSettle  = has_any_permission(['invoices_direct_recovery', 'invoices_create', 'settlements_create', 'payments_manage']);
                                             ?>
                                             <div class="btn-group btn-group-sm">
@@ -553,7 +613,7 @@ require_once INCLUDES_PATH . '/topbar.php';
                                                         </a>
                                                     <?php endif; ?>
                                                 <?php endif; ?>
-                                                <?php if ($inv['status'] !== 'cancelled' && $inv['status'] !== 'settled' && has_permission('invoices_cancel')): ?>
+                                                <?php if ($inv['status'] !== 'cancelled' && !$isEffSettled && has_permission('invoices_cancel')): ?>
                                                     <a href="action.php?action=cancel&id=<?= $inv['id'] ?>" class="btn btn-outline-danger" title="Cancel Invoice" onclick="return confirm('Are you sure you want to cancel this invoice?');">
                                                         <i class="bi bi-x-circle"></i>
                                                     </a>
@@ -564,6 +624,19 @@ require_once INCLUDES_PATH . '/topbar.php';
                                 <?php endforeach; ?>
                             <?php endif; ?>
                         </tbody>
+                        <?php if (!empty($invoices)): ?>
+                        <tfoot class="table-light fw-bold inv-register-tfoot">
+                            <tr>
+                                <td class="no-print"></td>
+                                <td colspan="6" class="text-end text-uppercase">Total (<span id="tfootBillsCount"><?= count($invoices) ?></span> Bills):</td>
+                                <td class="text-end text-dark" id="tfootNetTotal"><?= format_currency($regNetTotal) ?></td>
+                                <td class="text-end text-success" id="tfootCashTotal"><?= format_currency($regCashTotal) ?></td>
+                                <td class="text-end text-danger" id="tfootCreditTotal"><?= format_currency($regCreditTotal) ?></td>
+                                <td class="status-col d-none"></td>
+                                <td class="no-print"></td>
+                            </tr>
+                        </tfoot>
+                        <?php endif; ?>
                     </table>
                 </div>
             </div>
@@ -959,6 +1032,148 @@ function updateDirectSettlePreview() {
         noteEl.innerHTML = '<i class="bi bi-exclamation-triangle me-1"></i>Partial settlement' + partsTxt + ' — remaining <strong>' + fmtRs(left) + '</strong> will stay on credit.' + stockHint;
     }
 }
+</script>
+
+<style>
+@media print {
+    @page {
+        size: auto;
+        margin: 5mm !important;
+    }
+    .inv-register-card {
+        border: none !important;
+        box-shadow: none !important;
+        margin: 0 !important;
+    }
+    #invoicesRegisterTable {
+        width: 100% !important;
+        border-collapse: collapse !important;
+        font-size: 9.5px !important;
+        color: #000 !important;
+    }
+    #invoicesRegisterTable thead {
+        display: table-header-group !important;
+    }
+    #invoicesRegisterTable thead th {
+        background-color: #f1f5f9 !important;
+        color: #000 !important;
+        font-weight: 700 !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+    }
+    #invoicesRegisterTable tfoot {
+        display: table-row-group !important;
+    }
+    #invoicesRegisterTable tfoot td {
+        background-color: #fef3c7 !important;
+        color: #000 !important;
+        font-weight: 700 !important;
+        border-top: 1.5px solid #000 !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+    }
+    #invoicesRegisterTable th,
+    #invoicesRegisterTable td {
+        border: 1px solid #000 !important;
+        padding: 2px 4px !important;
+        line-height: 1.2 !important;
+        vertical-align: middle !important;
+    }
+    #invoicesRegisterTable tr {
+        page-break-inside: avoid !important;
+    }
+    #invoicesRegisterTable a {
+        color: #000 !important;
+        text-decoration: none !important;
+    }
+    #invoicesRegisterTable .badge {
+        border: none !important;
+        background: transparent !important;
+        color: #000 !important;
+        padding: 0 !important;
+        font-weight: 400 !important;
+        font-size: inherit !important;
+    }
+}
+</style>
+
+<script>
+(function() {
+    var _prevPageLenVal = null;
+    var _filterStatus = <?= json_encode($status) ?>;
+
+    function syncRegisterTotalsForPrint() {
+        var tbl = document.getElementById('invoicesRegisterTable');
+        if (!tbl) return;
+        var rows = tbl.querySelectorAll('tbody tr[data-status]');
+        var cnt = 0, net = 0, cash = 0, credit = 0;
+        rows.forEach(function(tr) {
+            if (tr.classList.contains('dms-dt-hidden') || tr.classList.contains('dms-dt-empty-search')) return;
+            cnt++;
+            if (tr.getAttribute('data-status') === 'cancelled' && _filterStatus !== 'cancelled') return;
+            var tds = tr.children;
+            if (tds.length >= 10) {
+                net    += parseFloat(tds[7].getAttribute('data-sort') || 0) || 0;
+                cash   += parseFloat(tds[8].getAttribute('data-sort') || 0) || 0;
+                credit += parseFloat(tds[9].getAttribute('data-sort') || 0) || 0;
+            }
+        });
+        var fMoney = function(v) {
+            return 'Rs. ' + Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        };
+        var pCnt = document.getElementById('printBillsCount');
+        var tCnt = document.getElementById('tfootBillsCount');
+        var tNet = document.getElementById('tfootNetTotal');
+        var tCash = document.getElementById('tfootCashTotal');
+        var tCred = document.getElementById('tfootCreditTotal');
+        if (pCnt) pCnt.textContent = cnt;
+        if (tCnt) tCnt.textContent = cnt;
+        if (tNet) tNet.textContent = fMoney(net);
+        if (tCash) tCash.textContent = fMoney(cash);
+        if (tCred) tCred.textContent = fMoney(credit);
+    }
+
+    function expandRowsForPrint() {
+        var tbl = document.getElementById('invoicesRegisterTable');
+        if (!tbl) return;
+        var wrap = tbl.closest('.table-responsive');
+        var dtControls = wrap ? wrap.parentElement.querySelector('.dms-dt-controls') : null;
+        var lenSel = dtControls ? dtControls.querySelector('select') : null;
+        if (lenSel) {
+            var allOpt = Array.from(lenSel.options).find(function(o) {
+                return o.text.trim().toLowerCase() === 'all' || parseInt(o.value, 10) <= 0;
+            });
+            if (allOpt && lenSel.value !== allOpt.value) {
+                _prevPageLenVal = lenSel.value;
+                lenSel.value = allOpt.value;
+                lenSel.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+        }
+        syncRegisterTotalsForPrint();
+    }
+
+    function restoreRowsAfterPrint() {
+        if (_prevPageLenVal === null) return;
+        var tbl = document.getElementById('invoicesRegisterTable');
+        var wrap = tbl ? tbl.closest('.table-responsive') : null;
+        var dtControls = wrap ? wrap.parentElement.querySelector('.dms-dt-controls') : null;
+        var lenSel = dtControls ? dtControls.querySelector('select') : null;
+        if (lenSel) {
+            lenSel.value = _prevPageLenVal;
+            lenSel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        _prevPageLenVal = null;
+        syncRegisterTotalsForPrint();
+    }
+
+    window.addEventListener('beforeprint', expandRowsForPrint);
+    window.addEventListener('afterprint', restoreRowsAfterPrint);
+
+    window.printInvoicesRegister = function() {
+        expandRowsForPrint();
+        window.print();
+    };
+})();
 </script>
 
 <?php

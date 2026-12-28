@@ -3178,7 +3178,7 @@ function ai_tool_prepare_cancel_invoice(array $args, array $ctx, ?array &$pendin
         return ['status' => 'needs_clarification', 'reason' => "No active invoice matched '{$invQuery}'."];
     }
     $inv = $rows[0];
-    if ($inv['status'] === 'settled') {
+    if (is_invoice_effectively_settled($inv)) {
         return ['error' => "Invoice #{$inv['invoice_number']} is already settled and cannot be cancelled directly. Use Sales Return or Reopen (if eligible) instead."];
     }
     if ((float)$inv['paid_amount'] > 0.01 || (float)$inv['return_amount'] > 0.01) {
@@ -4605,7 +4605,7 @@ function ai_execute_confirmed_action(string $actionToken, array $ctx): array {
             $invNum = db_transaction(function () use ($invId, $reason) {
                 $inv = db_fetch_one("SELECT * FROM sales_invoices WHERE id = ? FOR UPDATE", [$invId]);
                 if (!$inv || $inv['status'] === 'cancelled') throw new Exception('Invoice already cancelled or missing.');
-                if ($inv['status'] === 'settled') throw new Exception('Settled bills cannot be cancelled directly.');
+                if (is_invoice_effectively_settled($inv)) throw new Exception('Settled bills cannot be cancelled directly.');
 
                 if (empty($inv['load_sheet_id'])) {
                     $items = db_fetch_all("SELECT * FROM sales_invoice_items WHERE invoice_id = ?", [$invId]);
@@ -4643,6 +4643,9 @@ function ai_execute_confirmed_action(string $actionToken, array $ctx): array {
                 }
                 foreach (array_keys($accs) as $aid) recalculate_account_balance((int)$aid);
                 db()->prepare("UPDATE sales_invoices SET status = 'cancelled', cancel_reason = ?, cancelled_at = NOW(), updated_at = NOW() WHERE id = ?")->execute([$reason, $invId]);
+                if (function_exists('restore_order_and_load_sheet_on_invoice_cancel')) {
+                    restore_order_and_load_sheet_on_invoice_cancel($inv);
+                }
                 if (!empty($inv['customer_id'])) recalculate_customer_balance((int)$inv['customer_id']);
 
                 log_audit('cancel_invoice', 'invoices', (string)$invId, "Cancelled invoice #{$inv['invoice_number']} via AI: {$reason}");

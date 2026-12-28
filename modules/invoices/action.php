@@ -35,7 +35,7 @@ if ($action === 'cancel') {
         redirect(APP_URL . '/modules/invoices/view.php?id=' . $id);
     }
 
-    if ($invoice['status'] === 'settled') {
+    if (is_invoice_effectively_settled($invoice)) {
         set_flash('danger', 'Settled bills cannot be cancelled directly. Settle corrections through returns or vouchers.');
         redirect(APP_URL . '/modules/invoices/view.php?id=' . $id);
     }
@@ -111,11 +111,58 @@ if ($action === 'cancel') {
             recalculate_customer_balance((int)$invoice['customer_id']);
         }
 
+        // Clean up any untouched (0/0/0/0) settlement_items rows referencing this cancelled invoice
+        $zeroSetItems = db_fetch_all("
+            SELECT id, settlement_id
+            FROM settlement_items
+            WHERE invoice_id = ?
+              AND cash_amount <= 0.009
+              AND credit_amount <= 0.009
+              AND return_amount <= 0.009
+              AND COALESCE(discount_amount, 0) <= 0.009
+        ", [$id]);
+        foreach ($zeroSetItems as $zsi) {
+            $zStId = (int)$zsi['settlement_id'];
+            db()->prepare("DELETE FROM settlement_items WHERE id = ?")->execute([(int)$zsi['id']]);
+            $remAgg = db_fetch_one("
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(bill_amount), 0) AS inv_amt,
+                       COALESCE(SUM(cash_amount), 0) AS cash_amt,
+                       COALESCE(SUM(credit_amount), 0) AS credit_amt,
+                       COALESCE(SUM(return_amount), 0) AS ret_amt,
+                       COALESCE(SUM(discount_amount), 0) AS disc_amt,
+                       COALESCE(SUM(difference_amount), 0) AS diff_amt
+                FROM settlement_items WHERE settlement_id = ?
+            ", [$zStId]);
+            if ((int)($remAgg['cnt'] ?? 0) === 0) {
+                db()->prepare("DELETE FROM cash_submissions WHERE settlement_id = ?")->execute([$zStId]);
+                db()->prepare("DELETE FROM settlements WHERE id = ?")->execute([$zStId]);
+            } else {
+                $rDiff = round((float)$remAgg['diff_amt'], 2);
+                db()->prepare("
+                    UPDATE settlements
+                    SET total_invoices_amount = ?, total_cash_received = ?, total_credit_given = ?,
+                        total_returns_amount = ?, total_discount_allowed = ?, difference_amount = ?,
+                        status = ?, updated_at = NOW()
+                    WHERE id = ?
+                ")->execute([
+                    round((float)$remAgg['inv_amt'], 2), round((float)$remAgg['cash_amt'], 2),
+                    round((float)$remAgg['credit_amt'], 2), round((float)$remAgg['ret_amt'], 2),
+                    round((float)$remAgg['disc_amt'], 2), $rDiff,
+                    (abs($rDiff) <= 0.01 ? 'finalized' : 'reconciled'), $zStId
+                ]);
+            }
+        }
+
         db()->prepare("
             UPDATE sales_invoices 
             SET status = 'cancelled', cancel_reason = 'Cancelled by user', cancelled_at = NOW(), updated_at = NOW() 
             WHERE id = ?
         ")->execute([$id]);
+
+        if (function_exists('restore_order_and_load_sheet_on_invoice_cancel')) {
+            restore_order_and_load_sheet_on_invoice_cancel($invoice);
+        }
 
         log_audit('cancel_invoice', 'invoices', (string)$id, "Cancelled invoice #{$invoice['invoice_number']} (Net: " . number_format((float)$invoice['net_amount'], 2) . ")");
 

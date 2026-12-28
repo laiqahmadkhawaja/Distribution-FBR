@@ -9,6 +9,7 @@ require_once __DIR__ . '/../../config/config.php';
 require_once INCLUDES_PATH . '/response.php';
 require_once INCLUDES_PATH . '/auth.php';
 require_once INCLUDES_PATH . '/permission.php';
+require_once INCLUDES_PATH . '/accounting_functions.php';
 
 header('Content-Type: application/json; charset=utf-8');
 
@@ -18,6 +19,10 @@ if (!is_logged_in()) {
 
 if (!has_permission('loading_create') && !has_permission('loading_view')) {
     json_error('Permission denied', [], 403);
+}
+
+if (function_exists('repair_cancelled_bill_loaded_orders')) {
+    repair_cancelled_bill_loaded_orders();
 }
 
 $salesmanId   = isset($_GET['salesman_id']) ? (int)$_GET['salesman_id'] : 0;

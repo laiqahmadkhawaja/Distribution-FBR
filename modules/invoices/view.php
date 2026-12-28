@@ -22,6 +22,10 @@ if ($id <= 0) {
     redirect(APP_URL . '/modules/invoices/index.php');
 }
 
+if (function_exists('repair_untouched_settled_invoices')) {
+    repair_untouched_settled_invoices();
+}
+
 $invoice = db_fetch_one("
     SELECT 
         inv.*,
@@ -171,7 +175,7 @@ require_once INCLUDES_PATH . '/topbar.php';
                     </button>
                     <?php endif; ?>
                 <?php endif; ?>
-                <?php if ($invoice['status'] !== 'cancelled' && $invoice['status'] !== 'settled' && has_permission('invoices_cancel')): ?>
+                <?php if ($invoice['status'] !== 'cancelled' && !is_invoice_effectively_settled($invoice) && has_permission('invoices_cancel')): ?>
                     <a href="action.php?action=cancel&id=<?= $invoice['id'] ?>" class="btn btn-outline-danger btn-sm" onclick="return confirm('Cancel this invoice?');">
                         <i class="bi bi-x-circle me-1"></i> Cancel Bill
                     </a>

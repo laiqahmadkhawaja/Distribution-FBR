@@ -75,6 +75,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if ($invoiceId <= 0) continue;
 
+        // Skip untouched bills (all 0s for cash, credit, return, discount) so they remain finalized & cancellable
+        if ($cash <= 0.009 && $credit <= 0.009 && $return <= 0.009 && $discount <= 0.009) {
+            continue;
+        }
+
         $diff = round($billAmount - ($cash + $credit + $return + $discount), 2);
 
         $totalInvoiced += $billAmount;
@@ -101,7 +106,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $netDifference = round($totalInvoiced - ($totalCash + $totalCredit + $totalReturns + $totalDiscount), 2);
 
     if (empty($validItems)) {
-        $errors[] = "No valid bills submitted.";
+        $errors[] = "Please enter cash, credit, return, or discount on at least one bill to settle.";
     }
 
     if (empty($errors)) {
@@ -272,15 +277,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ]);
             }
 
-            // 4. Mark Delivery Run(s) as completed and Load Sheet(s) as returned_closed
+            // 4. Mark Delivery Run(s) as completed and Load Sheet(s) as returned_closed ONLY when all active bills are settled
             $settledInvIds = array_values(array_unique(array_filter(array_map(fn($vi) => (int)$vi['invoice_id'], $validItems))));
             $runsToComplete = [];
+            $candidateRunIds = [];
             if ($deliveryRunId) {
-                $runsToComplete[$deliveryRunId] = true;
+                $candidateRunIds[(int)$deliveryRunId] = true;
             }
             $loadSheetsToClose = [];
+            $candidateLsIds = [];
             if ($loadSheetId) {
-                $loadSheetsToClose[$loadSheetId] = true;
+                $candidateLsIds[(int)$loadSheetId] = true;
             }
 
             if (!empty($settledInvIds)) {
@@ -293,16 +300,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     WHERE invoice_id IN ({$invPlaceholders})
                 ", $settledInvIds);
                 foreach ($candidateRuns as $cr) {
-                    $cRunId = (int)$cr['delivery_run_id'];
-                    $pendingCnt = (int)db_fetch_val("
-                        SELECT COUNT(*)
-                        FROM delivery_run_bills drb
-                        JOIN sales_invoices si ON drb.invoice_id = si.id
-                        WHERE drb.delivery_run_id = ? AND si.status != 'cancelled' AND si.status != 'settled'
-                    ", [$cRunId]);
-                    if ($pendingCnt === 0) {
-                        $runsToComplete[$cRunId] = true;
-                    }
+                    $candidateRunIds[(int)$cr['delivery_run_id']] = true;
                 }
 
                 // Find load sheets whose active invoices are now all settled
@@ -312,15 +310,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     WHERE id IN ({$invPlaceholders}) AND load_sheet_id IS NOT NULL
                 ", $settledInvIds);
                 foreach ($candidateSheets as $cs) {
-                    $cLsId = (int)$cs['load_sheet_id'];
-                    $pendingLsCnt = (int)db_fetch_val("
-                        SELECT COUNT(*)
-                        FROM sales_invoices
-                        WHERE load_sheet_id = ? AND status != 'cancelled' AND status != 'settled'
-                    ", [$cLsId]);
-                    if ($pendingLsCnt === 0) {
-                        $loadSheetsToClose[$cLsId] = true;
-                    }
+                    $candidateLsIds[(int)$cs['load_sheet_id']] = true;
+                }
+            }
+
+            foreach (array_keys($candidateRunIds) as $cRunId) {
+                if ($cRunId <= 0) continue;
+                $pendingCnt = (int)db_fetch_val("
+                    SELECT COUNT(*)
+                    FROM delivery_run_bills drb
+                    JOIN sales_invoices si ON drb.invoice_id = si.id
+                    WHERE drb.delivery_run_id = ? AND si.status != 'cancelled' AND si.status != 'settled'
+                ", [$cRunId]);
+                if ($pendingCnt === 0) {
+                    $runsToComplete[$cRunId] = true;
+                }
+            }
+            foreach (array_keys($candidateLsIds) as $cLsId) {
+                if ($cLsId <= 0) continue;
+                $pendingLsCnt = (int)db_fetch_val("
+                    SELECT COUNT(*)
+                    FROM sales_invoices
+                    WHERE load_sheet_id = ? AND status != 'cancelled' AND status != 'settled'
+                ", [$cLsId]);
+                if ($pendingLsCnt === 0) {
+                    $loadSheetsToClose[$cLsId] = true;
                 }
             }
 

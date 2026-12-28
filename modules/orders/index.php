@@ -5,7 +5,12 @@
  */
 
 require_once __DIR__ . '/../../config/config.php';
+require_once INCLUDES_PATH . '/accounting_functions.php';
 require_permission('orders_view');
+
+if (function_exists('repair_cancelled_bill_loaded_orders')) {
+    repair_cancelled_bill_loaded_orders();
+}
 
 $pageTitle = 'Order Booking — ' . APP_NAME;
 $activeMenu = 'orders';

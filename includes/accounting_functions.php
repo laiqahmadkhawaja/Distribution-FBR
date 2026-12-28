@@ -514,17 +514,234 @@ function get_account_ledger(int $accountId, string $fromDate, string $toDate): a
  * @param int|null $settledItemCount Optional precomputed count from settlement_items
  * @return bool
  */
+/**
+ * Determine whether a bill was actually settled (has at least one non-zero cash/credit/return/discount figure, or is Rs. 0 net).
+ * Bills left untouched (0/0/0/0) on a multi-bill settlement sheet must NOT be treated as settled.
+ */
+function is_invoice_effectively_settled(array $invoice): bool {
+    if (($invoice['status'] ?? '') !== 'settled' && ($invoice['reconciliation_status'] ?? '') !== 'settled') {
+        return false;
+    }
+    $net = round((float)($invoice['net_amount'] ?? 0), 2);
+    if ($net <= 0.01) {
+        return true;
+    }
+    $settledTotal = round(
+        (float)($invoice['paid_amount'] ?? 0)
+        + (float)($invoice['credit_amount'] ?? 0)
+        + (float)($invoice['return_amount'] ?? 0)
+        + (float)($invoice['settlement_discount'] ?? 0),
+        2
+    );
+    return $settledTotal > 0.009;
+}
+
 function is_invoice_settled(array $invoice, ?int $settledItemCount = null): bool {
     if (($invoice['status'] ?? '') === 'settled' || ($invoice['reconciliation_status'] ?? '') === 'settled') {
-        return true;
+        return is_invoice_effectively_settled($invoice);
     }
     if ($settledItemCount !== null) {
         return $settledItemCount > 0;
     }
     if (!empty($invoice['id'])) {
-        return (bool)db_fetch_val("SELECT id FROM settlement_items WHERE invoice_id = ? LIMIT 1", [(int)$invoice['id']]);
+        return (bool)db_fetch_val("
+            SELECT si.id
+            FROM settlement_items si
+            WHERE si.invoice_id = ?
+              AND (si.cash_amount > 0.009 OR si.credit_amount > 0.009 OR si.return_amount > 0.009 OR COALESCE(si.discount_amount, 0) > 0.009)
+            LIMIT 1
+        ", [(int)$invoice['id']]);
     }
     return false;
+}
+
+/**
+ * Idempotently revert untouched invoices (paid=0, credit=0, return=0, discount=0 on net > 0)
+ * that were falsely marked 'settled' when another bill on the same settlement sheet was finalized.
+ */
+function repair_untouched_settled_invoices(): int {
+    static $alreadyRan = false;
+    if ($alreadyRan) {
+        return 0;
+    }
+    $alreadyRan = true;
+
+    try {
+        ensure_settlement_discount_columns();
+        $candidates = db_fetch_all("
+            SELECT inv.id, inv.load_sheet_id
+            FROM sales_invoices inv
+            WHERE inv.status = 'settled'
+              AND inv.net_amount > 0.01
+              AND inv.paid_amount <= 0.009
+              AND inv.credit_amount <= 0.009
+              AND inv.return_amount <= 0.009
+              AND COALESCE(inv.settlement_discount, 0) <= 0.009
+              AND NOT EXISTS (
+                  SELECT 1 FROM customer_payments cp
+                  WHERE cp.reference_no = inv.invoice_number
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM sales_returns sr
+                  WHERE sr.invoice_id = inv.id AND sr.status != 'cancelled'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM settlement_items si_nz
+                  WHERE si_nz.invoice_id = inv.id
+                    AND (si_nz.cash_amount > 0.009 OR si_nz.credit_amount > 0.009 OR si_nz.return_amount > 0.009 OR COALESCE(si_nz.discount_amount, 0) > 0.009)
+              )
+        ");
+
+        if (empty($candidates)) {
+            return 0;
+        }
+
+        $ownTx = !db()->inTransaction();
+        if ($ownTx) {
+            db()->beginTransaction();
+        }
+
+        $revertedCount = 0;
+        $touchedSettlementIds = [];
+        $touchedLoadSheetIds  = [];
+        $touchedRunIds        = [];
+
+        $stmtResetInv = db()->prepare("
+            UPDATE sales_invoices
+            SET status = 'finalized',
+                reconciliation_status = 'pending',
+                payment_status = 'unpaid',
+                updated_at = NOW()
+            WHERE id = ?
+        ");
+        $stmtResetDrb = db()->prepare("
+            UPDATE delivery_run_bills
+            SET delivery_status = 'pending',
+                cash_collected = 0.00,
+                credit_given = 0.00,
+                return_value = 0.00,
+                delivered_at = NULL
+            WHERE invoice_id = ?
+        ");
+
+        foreach ($candidates as $row) {
+            $invId = (int)$row['id'];
+            $lsId  = !empty($row['load_sheet_id']) ? (int)$row['load_sheet_id'] : 0;
+
+            $zeroItems = db_fetch_all("
+                SELECT id, settlement_id
+                FROM settlement_items
+                WHERE invoice_id = ?
+                  AND cash_amount <= 0.009
+                  AND credit_amount <= 0.009
+                  AND return_amount <= 0.009
+                  AND COALESCE(discount_amount, 0) <= 0.009
+            ", [$invId]);
+
+            foreach ($zeroItems as $zi) {
+                $touchedSettlementIds[(int)$zi['settlement_id']] = true;
+                db()->prepare("DELETE FROM settlement_items WHERE id = ?")->execute([(int)$zi['id']]);
+            }
+
+            $runRows = db_fetch_all("SELECT DISTINCT delivery_run_id FROM delivery_run_bills WHERE invoice_id = ?", [$invId]);
+            foreach ($runRows as $rr) {
+                $touchedRunIds[(int)$rr['delivery_run_id']] = true;
+            }
+            $stmtResetDrb->execute([$invId]);
+            $stmtResetInv->execute([$invId]);
+
+            if ($lsId > 0) {
+                $touchedLoadSheetIds[$lsId] = true;
+            }
+            $revertedCount++;
+        }
+
+        // Recalculate affected settlement headers after removing zeroed-out items
+        foreach (array_keys($touchedSettlementIds) as $stId) {
+            $agg = db_fetch_one("
+                SELECT
+                    COUNT(*) AS cnt,
+                    COALESCE(SUM(bill_amount), 0) AS inv_amt,
+                    COALESCE(SUM(cash_amount), 0) AS cash_amt,
+                    COALESCE(SUM(credit_amount), 0) AS credit_amt,
+                    COALESCE(SUM(return_amount), 0) AS ret_amt,
+                    COALESCE(SUM(discount_amount), 0) AS disc_amt,
+                    COALESCE(SUM(difference_amount), 0) AS diff_amt
+                FROM settlement_items
+                WHERE settlement_id = ?
+            ", [$stId]);
+            if ((int)($agg['cnt'] ?? 0) === 0) {
+                db()->prepare("DELETE FROM cash_submissions WHERE settlement_id = ?")->execute([$stId]);
+                db()->prepare("DELETE FROM settlements WHERE id = ?")->execute([$stId]);
+            } else {
+                $stDiff = round((float)$agg['diff_amt'], 2);
+                $stStatus = (abs($stDiff) <= 0.01) ? 'finalized' : 'reconciled';
+                db()->prepare("
+                    UPDATE settlements
+                    SET total_invoices_amount = ?,
+                        total_cash_received = ?,
+                        total_credit_given = ?,
+                        total_returns_amount = ?,
+                        total_discount_allowed = ?,
+                        difference_amount = ?,
+                        status = ?,
+                        updated_at = NOW()
+                    WHERE id = ?
+                ")->execute([
+                    round((float)$agg['inv_amt'], 2),
+                    round((float)$agg['cash_amt'], 2),
+                    round((float)$agg['credit_amt'], 2),
+                    round((float)$agg['ret_amt'], 2),
+                    round((float)$agg['disc_amt'], 2),
+                    $stDiff,
+                    $stStatus,
+                    $stId
+                ]);
+            }
+        }
+
+        // Reopen delivery runs & load sheets if they still have pending unsettled bills
+        foreach (array_keys($touchedRunIds) as $rId) {
+            $pendingRun = (int)db_fetch_val("
+                SELECT COUNT(*)
+                FROM delivery_run_bills drb
+                JOIN sales_invoices si ON drb.invoice_id = si.id
+                WHERE drb.delivery_run_id = ? AND si.status NOT IN ('cancelled', 'settled')
+            ", [$rId]);
+            if ($pendingRun > 0) {
+                db()->prepare("
+                    UPDATE delivery_runs
+                    SET status = 'assigned', updated_at = NOW()
+                    WHERE id = ? AND status = 'completed'
+                ")->execute([$rId]);
+            }
+        }
+        foreach (array_keys($touchedLoadSheetIds) as $lsId) {
+            $pendingLs = (int)db_fetch_val("
+                SELECT COUNT(*)
+                FROM sales_invoices
+                WHERE load_sheet_id = ? AND status NOT IN ('cancelled', 'settled')
+            ", [$lsId]);
+            if ($pendingLs > 0) {
+                db()->prepare("
+                    UPDATE load_sheets
+                    SET status = 'issued', updated_at = NOW()
+                    WHERE id = ? AND status = 'returned_closed'
+                ")->execute([$lsId]);
+            }
+        }
+
+        if ($ownTx) {
+            db()->commit();
+        }
+        return $revertedCount;
+    } catch (\Throwable $e) {
+        if (db()->inTransaction()) {
+            try { db()->rollBack(); } catch (\Throwable $ignored) {}
+        }
+        error_log('repair_untouched_settled_invoices error: ' . $e->getMessage());
+        return 0;
+    }
 }
 
 /**
@@ -2898,4 +3115,282 @@ function get_customer_ledger_statement(int $customerId, string $fromDate, string
         'opening_balance' => round($openingBalance, 2),
         'entries'         => $entries,
     ];
+}
+
+/**
+ * Restore linked order & load sheet cleanly whenever a sales invoice is cancelled.
+ *
+ * - For Load-Sheet invoices: reverses dispatched warehouse stock once (if the parent
+ *   load sheet was issued/returned_closed and stock has not already been reversed),
+ *   subtracts the invoice's quantities from load_sheet_items so subsequent whole-sheet
+ *   cancellation cannot double-reverse stock, removes this order from load_sheet_orders,
+ *   and updates or cancels the parent load sheet depending on remaining orders/bills.
+ * - Restores orders.status from 'loaded'/'partially_loaded' back to 'confirmed' when no
+ *   non-cancelled invoices or non-cancelled load sheet links remain for that order.
+ */
+function restore_order_and_load_sheet_on_invoice_cancel(array $invoice): array
+{
+    $invId   = (int)($invoice['id'] ?? 0);
+    $orderId = (int)($invoice['order_id'] ?? 0);
+    $lsId    = (int)($invoice['load_sheet_id'] ?? 0);
+    $invNo   = (string)($invoice['invoice_number'] ?? ('INV-' . $invId));
+
+    $result = [
+        'stock_reversed'       => false,
+        'order_restored'       => false,
+        'load_sheet_cancelled' => false,
+    ];
+
+    if ($invId <= 0) {
+        return $result;
+    }
+
+    if ($lsId > 0) {
+        $sheet = db_fetch_one("SELECT * FROM load_sheets WHERE id = ? FOR UPDATE", [$lsId]);
+        if ($sheet) {
+            $lsStatus    = (string)($sheet['status'] ?? '');
+            $warehouseId = max(1, (int)($sheet['warehouse_id'] ?? 1));
+
+            $lsWasDispatched = (int)db_fetch_val(
+                "SELECT COUNT(*) FROM stock_movements WHERE reference_type = 'load_sheet' AND reference_id = ? AND movement_type = 'sales_dispatch'",
+                [$lsId]
+            ) > 0;
+            $lsAlreadyReversed = (int)db_fetch_val(
+                "SELECT COUNT(*) FROM stock_movements WHERE reference_type = 'load_sheet' AND reference_id = ? AND movement_type = 'stock_adjustment_add'",
+                [$lsId]
+            ) > 0;
+            $invAlreadyReversed = (int)db_fetch_val(
+                "SELECT COUNT(*) FROM stock_movements WHERE reference_type = 'adjustment' AND reference_id = ? AND movement_type = 'stock_adjustment_add'",
+                [$invId]
+            ) > 0;
+
+            $items = db_fetch_all("SELECT * FROM sales_invoice_items WHERE invoice_id = ?", [$invId]);
+
+            if (in_array($lsStatus, ['issued', 'returned_closed'], true) && $lsWasDispatched && !$lsAlreadyReversed && !$invAlreadyReversed) {
+                foreach ($items as $item) {
+                    $pid    = (int)$item['product_id'];
+                    $revQty = (float)$item['quantity'];
+                    $alreadyReturnedQty = (float)db_fetch_val("
+                        SELECT COALESCE(SUM(sri.quantity), 0)
+                        FROM sales_return_items sri
+                        JOIN sales_returns sr ON sr.id = sri.sales_return_id
+                        WHERE sr.invoice_id = ? AND sri.product_id = ? AND sr.status != 'cancelled'
+                    ", [$invId, $pid]);
+                    $netRevQty = max(0.0, $revQty - $alreadyReturnedQty);
+
+                    if ($netRevQty > 0 && function_exists('record_stock_movement')) {
+                        $lineTot   = (float)$item['line_total'];
+                        $ratio     = $revQty > 0 ? min(1.0, $netRevQty / $revQty) : 1.0;
+                        $revTot    = round($lineTot * $ratio, 2);
+                        $pieceCost = $netRevQty > 0 ? round($revTot / $netRevQty, 6) : 0.0;
+
+                        $mvData = [
+                            'product_id'     => $pid,
+                            'warehouse_id'   => $warehouseId,
+                            'movement_type'  => 'stock_adjustment_add',
+                            'reference_type' => 'adjustment',
+                            'reference_id'   => $invId,
+                            'qty_in'         => $netRevQty,
+                            'qty_out'        => 0,
+                            'unit_cost'      => $pieceCost,
+                            'total_cost'     => $revTot,
+                            'remarks'        => "Stock reversal for cancelled invoice #{$invNo} (Load Sheet #{$sheet['load_number']})",
+                            'condition_type' => 'saleable',
+                        ];
+                        if (!empty($item['batch_id']))    $mvData['batch_id']    = (int)$item['batch_id'];
+                        if (!empty($item['batch_no']))    $mvData['batch_no']    = (string)$item['batch_no'];
+                        if (!empty($item['expiry_date'])) $mvData['expiry_date'] = (string)$item['expiry_date'];
+
+                        record_stock_movement($mvData);
+                        $result['stock_reversed'] = true;
+                    }
+
+                    // Deduct this invoice's quantities from load_sheet_items so cancelling the sheet later won't double-reverse
+                    $itemBatchId = !empty($item['batch_id']) ? (int)$item['batch_id'] : 0;
+                    if ($itemBatchId > 0) {
+                        $lsItem = db_fetch_one(
+                            "SELECT id FROM load_sheet_items WHERE load_sheet_id = ? AND product_id = ? AND batch_id = ? LIMIT 1",
+                            [$lsId, $pid, $itemBatchId]
+                        );
+                    } else {
+                        $lsItem = db_fetch_one(
+                            "SELECT id FROM load_sheet_items WHERE load_sheet_id = ? AND product_id = ? LIMIT 1",
+                            [$lsId, $pid]
+                        );
+                    }
+                    if ($lsItem) {
+                        db()->prepare("
+                            UPDATE load_sheet_items
+                            SET carton_qty   = GREATEST(0, carton_qty - ?),
+                                pack_qty     = GREATEST(0, pack_qty - ?),
+                                pcs_qty      = GREATEST(0, pcs_qty - ?),
+                                ordered_qty  = GREATEST(0, ordered_qty - ?),
+                                required_qty = GREATEST(0, required_qty - ?),
+                                loaded_qty   = GREATEST(0, loaded_qty - ?),
+                                total_amount = GREATEST(0, total_amount - ?)
+                            WHERE id = ?
+                        ")->execute([
+                            (float)($item['carton_qty'] ?? 0),
+                            (float)($item['pack_qty'] ?? 0),
+                            (float)($item['pcs_qty'] ?? 0),
+                            $revQty,
+                            $revQty,
+                            $netRevQty,
+                            (float)($item['line_total'] ?? 0),
+                            (int)$lsItem['id'],
+                        ]);
+                    }
+                }
+            }
+
+            if ($orderId > 0) {
+                db()->prepare("DELETE FROM load_sheet_orders WHERE load_sheet_id = ? AND order_id = ?")
+                    ->execute([$lsId, $orderId]);
+            }
+
+            if ($lsStatus !== 'cancelled') {
+                $remOrders = db_fetch_one("
+                    SELECT COUNT(DISTINCT lso.order_id) AS cnt,
+                           COALESCE(SUM(o.net_amount), 0) AS amt
+                    FROM load_sheet_orders lso
+                    JOIN orders o ON o.id = lso.order_id
+                    WHERE lso.load_sheet_id = ?
+                ", [$lsId]);
+                $remOrdCnt     = (int)($remOrders['cnt'] ?? 0);
+                $remAmt        = round((float)($remOrders['amt'] ?? 0), 2);
+                $remActiveInvs = (int)db_fetch_val(
+                    "SELECT COUNT(*) FROM sales_invoices WHERE load_sheet_id = ? AND id != ? AND status != 'cancelled'",
+                    [$lsId, $invId]
+                );
+
+                if ($remOrdCnt === 0 && $remActiveInvs === 0) {
+                    db()->prepare("
+                        UPDATE load_sheets
+                        SET status = 'cancelled', total_orders = 0, total_amount = 0.00, updated_at = NOW()
+                        WHERE id = ?
+                    ")->execute([$lsId]);
+                    $result['load_sheet_cancelled'] = true;
+                } else {
+                    db()->prepare("
+                        UPDATE load_sheets
+                        SET total_orders = ?, total_amount = ?, updated_at = NOW()
+                        WHERE id = ?
+                    ")->execute([$remOrdCnt, $remAmt, $lsId]);
+                }
+            }
+        }
+    }
+
+    if ($orderId > 0) {
+        $ord = db_fetch_one("SELECT id, status FROM orders WHERE id = ? FOR UPDATE", [$orderId]);
+        if ($ord && in_array((string)$ord['status'], ['loaded', 'partially_loaded'], true)) {
+            $activeInvCount = (int)db_fetch_val(
+                "SELECT COUNT(*) FROM sales_invoices WHERE order_id = ? AND id != ? AND status != 'cancelled'",
+                [$orderId, $invId]
+            );
+            $activeLsCount = (int)db_fetch_val("
+                SELECT COUNT(*)
+                FROM load_sheet_orders lso
+                JOIN load_sheets ls ON ls.id = lso.load_sheet_id
+                WHERE lso.order_id = ? AND ls.status != 'cancelled'
+            ", [$orderId]);
+
+            if ($activeInvCount === 0 && $activeLsCount === 0) {
+                db()->prepare("UPDATE orders SET status = 'confirmed', updated_at = NOW() WHERE id = ?")
+                    ->execute([$orderId]);
+                $result['order_restored'] = true;
+            }
+        }
+    }
+
+    return $result;
+}
+
+/**
+ * Idempotent repair for orders stuck in 'loaded'/'partially_loaded' after their
+ * invoice (or parent load sheet) was cancelled before order-restoration existed.
+ */
+function repair_cancelled_bill_loaded_orders(): int
+{
+    $stuckOrders = db_fetch_all("
+        SELECT o.id, o.order_number
+        FROM orders o
+        WHERE o.status IN ('loaded', 'partially_loaded')
+          AND NOT EXISTS (
+              SELECT 1 FROM sales_invoices inv_act
+              WHERE inv_act.order_id = o.id AND inv_act.status != 'cancelled'
+          )
+          AND (
+              EXISTS (
+                  SELECT 1 FROM sales_invoices inv_can
+                  WHERE inv_can.order_id = o.id AND inv_can.status = 'cancelled'
+              )
+              OR NOT EXISTS (
+                  SELECT 1 FROM load_sheet_orders lso
+                  JOIN load_sheets ls ON ls.id = lso.load_sheet_id
+                  WHERE lso.order_id = o.id AND ls.status IN ('draft', 'issued')
+              )
+          )
+        LIMIT 200
+    ");
+
+    if (empty($stuckOrders)) {
+        return 0;
+    }
+
+    $repaired = 0;
+    $ownTx = !db()->inTransaction();
+    if ($ownTx) {
+        db()->beginTransaction();
+    }
+
+    try {
+        foreach ($stuckOrders as $ord) {
+            $orderId = (int)$ord['id'];
+            $cancelledInvs = db_fetch_all(
+                "SELECT * FROM sales_invoices WHERE order_id = ? AND status = 'cancelled' ORDER BY id ASC",
+                [$orderId]
+            );
+
+            $restoredThisOrder = false;
+            if (!empty($cancelledInvs)) {
+                foreach ($cancelledInvs as $inv) {
+                    $res = restore_order_and_load_sheet_on_invoice_cancel($inv);
+                    if (!empty($res['order_restored'])) {
+                        $restoredThisOrder = true;
+                    }
+                }
+            } else {
+                $activeLsCount = (int)db_fetch_val("
+                    SELECT COUNT(*)
+                    FROM load_sheet_orders lso
+                    JOIN load_sheets ls ON ls.id = lso.load_sheet_id
+                    WHERE lso.order_id = ? AND ls.status != 'cancelled'
+                ", [$orderId]);
+                if ($activeLsCount === 0) {
+                    db()->prepare("UPDATE orders SET status = 'confirmed', updated_at = NOW() WHERE id = ? AND status IN ('loaded', 'partially_loaded')")
+                        ->execute([$orderId]);
+                    $restoredThisOrder = true;
+                }
+            }
+
+            if ($restoredThisOrder) {
+                $repaired++;
+                if (function_exists('log_audit')) {
+                    log_audit('auto_repair_loaded_order', 'orders', (string)$orderId, "Auto-restored stuck Order #{$ord['order_number']} to confirmed after cancelled bill");
+                }
+            }
+        }
+
+        if ($ownTx) {
+            db()->commit();
+        }
+        return $repaired;
+    } catch (Exception $e) {
+        if ($ownTx && db()->inTransaction()) {
+            db()->rollBack();
+        }
+        error_log("repair_cancelled_bill_loaded_orders error: " . $e->getMessage());
+        return 0;
+    }
 }
