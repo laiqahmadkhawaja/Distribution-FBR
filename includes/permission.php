@@ -18,6 +18,7 @@ function get_granular_permission_catalog(): array {
         ['mobile_app', 'mobile_app_access', 'Mobile App Access', 'Open Field Sales & Delivery Mobile App interface and home screen', []],
         ['mobile_app', 'mobile_home_kpis', 'Mobile Home KPIs', 'View daily order, cash collection, route stop, and return counters on Mobile Home', []],
         ['mobile_app', 'mobile_order_book', 'Mobile Order Booking Tab', 'Access Book Order tab, view shop balances/catalog, and book mobile orders', []],
+        ['mobile_app', 'mobile_direct_invoice', 'Create Direct Bill / Invoice (Mobile)', 'Generate direct sales invoices (cash or credit) from the Mobile App cart with stock deduction and printable bill', ['mobile_order_book']],
         ['mobile_app', 'mobile_order_pricing_mode', 'Switch Rate Tier (Mobile)', 'Switch between Wholesale and Retail/MRP rates in mobile order cart', []],
         ['mobile_app', 'mobile_order_free_loose', 'Free Loose Scheme (Mobile)', 'Apply Free Loose Pieces trade scheme toggle in mobile cart', []],
         ['mobile_app', 'mobile_delivery_view', 'Mobile Delivery Sheet Tab', 'View assigned delivery run sheets and route shop bills in Mobile App', []],
@@ -256,7 +257,7 @@ function ensure_granular_rbac_schema(bool $forceReseed = false): void {
         // Role-specific Mobile App defaults (+ fix booker having 0 permissions originally)
         $mobileDefaults = [
             'manager' => [
-                'mobile_app_access', 'mobile_home_kpis', 'mobile_order_book', 'mobile_order_pricing_mode',
+                'mobile_app_access', 'mobile_home_kpis', 'mobile_order_book', 'mobile_direct_invoice', 'mobile_order_pricing_mode',
                 'mobile_order_free_loose', 'mobile_delivery_view', 'mobile_delivery_update',
                 'mobile_returns_view', 'mobile_returns_create', 'mobile_verify_warehouse',
                 'mobile_verify_cashier', 'mobile_switch_staff', 'mobile_booker_analytics',
@@ -265,13 +266,13 @@ function ensure_granular_rbac_schema(bool $forceReseed = false): void {
                 'ai_assistant_write_sales', 'ai_assistant_write_finance'
             ],
             'operator' => [
-                'mobile_app_access', 'mobile_home_kpis', 'mobile_order_book', 'mobile_order_pricing_mode',
+                'mobile_app_access', 'mobile_home_kpis', 'mobile_order_book', 'mobile_direct_invoice', 'mobile_order_pricing_mode',
                 'mobile_order_free_loose', 'mobile_delivery_view', 'mobile_returns_view', 'mobile_switch_staff',
                 'ai_assistant_use', 'ai_assistant_draft_order',
                 'ai_assistant_write_sales', 'ai_assistant_write_finance'
             ],
             'booker' => [
-                'mobile_app_access', 'mobile_home_kpis', 'mobile_order_book', 'mobile_order_pricing_mode',
+                'mobile_app_access', 'mobile_home_kpis', 'mobile_order_book', 'mobile_direct_invoice', 'mobile_order_pricing_mode',
                 'mobile_order_free_loose', 'mobile_booker_analytics',
                 'orders_view', 'orders_create', 'customers_view', 'products_view',
                 'ai_assistant_use', 'ai_assistant_draft_order'

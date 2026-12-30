@@ -30,6 +30,138 @@ $scopedBookerId       = get_scoped_booker_id(); // 0 = unrestricted, >0 = strict
 $canSwitchMobileStaff = !$isBookerScoped && (has_permission('mobile_switch_staff') || can_access_erp());
 $isFieldOnlyUser      = is_field_staff() || $isBookerScoped;
 
+/**
+ * Compute validated cart line items, packaging quantities, discounts, and net totals
+ * shared by mobile order booking and direct mobile invoicing.
+ */
+function mobile_prepare_cart_lines(
+    array $items,
+    string $pricingMode,
+    string $discountMode,
+    int $freeLoosePieces,
+    float &$subtotalDiscountPercent,
+    float &$subtotalDiscountAmount
+): array {
+    $grossAmount   = 0.0;
+    $discountTotal = 0.0;
+    $itemDiscount  = 0.0;
+    $totalCartons  = 0.0;
+    $totalUnits    = 0.0;
+    $validItems    = [];
+
+    foreach ($items as $item) {
+        $productId = (int)($item['product_id'] ?? 0);
+        $cartonQty = (float)($item['carton_qty'] ?? 0);
+        $packQty   = (float)($item['pack_qty'] ?? 0);
+        $pcsQty    = (float)($item['pcs_qty'] ?? 0);
+        $rate      = (float)($item['rate'] ?? 0);
+        $discPct   = (float)($item['discount_percent'] ?? 0);
+        $unitCode  = strtolower(trim((string)($item['unit'] ?? 'ctn')));
+
+        if ($productId <= 0) continue;
+        if ($cartonQty <= 0 && $packQty <= 0 && $pcsQty <= 0) continue;
+
+        $prod = db_fetch_one("SELECT * FROM products WHERE id = ?", [$productId]);
+        if (!$prod) continue;
+
+        $ratios      = get_product_packaging_ratios($prod);
+        $packsPerCtn = (float)$ratios['packs_per_ctn'];
+        $pcsPerPack  = (float)$ratios['pcs_per_pack'];
+        $pcsPerCtn   = (float)$ratios['pcs_per_ctn'];
+
+        $totalPieces = calculate_base_pieces($cartonQty, $packQty, $pcsQty, $packsPerCtn, $pcsPerPack);
+        $cartonEquiv = calculate_carton_equivalent($cartonQty, $packQty, $pcsQty, $packsPerCtn, $pcsPerPack);
+
+        $billablePcs        = $freeLoosePieces ? 0 : $pcsQty;
+        $billableBasePieces = calculate_base_pieces($cartonQty, $packQty, $billablePcs, $packsPerCtn, $pcsPerPack);
+        $billableCartons    = calculate_carton_equivalent($cartonQty, $packQty, $billablePcs, $packsPerCtn, $pcsPerPack);
+
+        if ($rate <= 0) {
+            if ($pricingMode === 'mrp') {
+                $cRate = (float)($prod['retail_carton_rate'] > 0 ? $prod['retail_carton_rate'] : ($prod['retail_rate'] > 0 ? $prod['retail_rate'] : ($prod['carton_rate'] ?: $prod['wholesale_rate'])));
+            } else {
+                $cRate = (float)($prod['carton_rate'] > 0 ? $prod['carton_rate'] : ($prod['wholesale_rate'] ?: 0));
+            }
+            if ($unitCode === 'pcs') {
+                $rate = (float)($pricingMode === 'mrp' && $prod['retail_piece_rate'] > 0 ? $prod['retail_piece_rate'] : ($prod['piece_rate'] > 0 ? $prod['piece_rate'] : ($pcsPerCtn > 0 ? round($cRate / $pcsPerCtn, 2) : $cRate)));
+            } elseif ($unitCode === 'pack' || $unitCode === 'pck') {
+                $rate = $packsPerCtn > 0 ? round($cRate / $packsPerCtn, 2) : $cRate;
+            } else {
+                $rate = $cRate;
+            }
+        }
+
+        if ($unitCode === 'pcs') {
+            $lineGross = round($billableBasePieces * $rate, 2);
+            $unitId = 4;
+        } elseif ($unitCode === 'pack' || $unitCode === 'pck') {
+            $billablePacks = ($cartonQty * $packsPerCtn) + $packQty + ($pcsPerPack > 0 ? ($billablePcs / $pcsPerPack) : 0);
+            $lineGross = round($billablePacks * $rate, 2);
+            $unitId = 3;
+        } else {
+            $lineGross = round($billableCartons * $rate, 2);
+            $unitId = 1;
+        }
+
+        if ($discountMode === 'subtotal') {
+            $lineDisc = 0.0;
+            $discPct  = 0.0;
+            $lineNet  = $lineGross;
+        } else {
+            $lineDisc      = round($lineGross * ($discPct / 100), 2);
+            $lineNet       = round($lineGross - $lineDisc, 2);
+            $itemDiscount += $lineDisc;
+            $discountTotal += $lineDisc;
+        }
+
+        $grossAmount  += $lineGross;
+        $totalCartons += $cartonQty;
+        $totalUnits   += ($totalPieces + $pcsQty);
+
+        $validItems[] = [
+            'product_id'       => $productId,
+            'unit_id'          => $unitId,
+            'carton_qty'       => $cartonQty,
+            'pack_qty'         => $packQty,
+            'pcs_qty'          => $pcsQty,
+            'quantity'         => $totalPieces,
+            'rate'             => $rate,
+            'discount_percent' => $discPct,
+            'discount_amount'  => $lineDisc,
+            'line_total'       => $lineNet,
+            'batch_id'         => !empty($item['batch_id']) ? (int)$item['batch_id'] : null,
+            'batch_no'         => !empty($item['batch_no']) ? clean_input($item['batch_no']) : null,
+            'expiry_date'      => !empty($item['expiry_date']) ? clean_input($item['expiry_date']) : null,
+        ];
+    }
+
+    $extraDiscount = 0.0;
+    if ($discountMode === 'subtotal') {
+        if ($subtotalDiscountAmount > 0) {
+            $extraDiscount           = min($grossAmount, $subtotalDiscountAmount);
+            $discountTotal           = $extraDiscount;
+            $subtotalDiscountPercent = $grossAmount > 0 ? round(($discountTotal / $grossAmount) * 100, 2) : 0;
+        } elseif ($subtotalDiscountPercent > 0) {
+            $extraDiscount          = round($grossAmount * ($subtotalDiscountPercent / 100), 2);
+            $discountTotal          = $extraDiscount;
+            $subtotalDiscountAmount = $extraDiscount;
+        }
+    }
+
+    $netAmount = round(max(0, $grossAmount - $discountTotal), 2);
+
+    return [
+        'items'          => $validItems,
+        'gross_amount'   => round($grossAmount, 2),
+        'item_discount'  => round($itemDiscount, 2),
+        'extra_discount' => round($extraDiscount, 2),
+        'discount_total' => round($discountTotal, 2),
+        'net_amount'     => $netAmount,
+        'total_cartons'  => round($totalCartons, 2),
+        'total_units'    => round($totalUnits, 0),
+    ];
+}
+
 try {
     switch ($action) {
         // -------------------------------------------------------------
@@ -437,114 +569,25 @@ try {
             $orderNumber = generate_document_number(PREFIX_ORDER, 'orders', 'order_number');
             $userId = current_user_id();
 
-            $grossAmount   = 0.0;
-            $discountTotal = 0.0;
-            $totalCartons  = 0.0;
-            $totalUnits    = 0.0;
-            $validItems    = [];
-
-            foreach ($items as $item) {
-                $productId = (int)($item['product_id'] ?? 0);
-                $cartonQty = (float)($item['carton_qty'] ?? 0);
-                $packQty   = (float)($item['pack_qty'] ?? 0);
-                $pcsQty    = (float)($item['pcs_qty'] ?? 0);
-                $rate      = (float)($item['rate'] ?? 0);
-                $discPct   = (float)($item['discount_percent'] ?? 0);
-                $unitCode  = strtolower(trim((string)($item['unit'] ?? 'ctn')));
-
-                if ($productId <= 0) continue;
-                if ($cartonQty <= 0 && $packQty <= 0 && $pcsQty <= 0) continue;
-
-                $prod = db_fetch_one("SELECT * FROM products WHERE id = ?", [$productId]);
-                if (!$prod) continue;
-
-                $ratios = get_product_packaging_ratios($prod);
-                $packsPerCtn = (float)$ratios['packs_per_ctn'];
-                $pcsPerPack  = (float)$ratios['pcs_per_pack'];
-                $pcsPerCtn   = (float)$ratios['pcs_per_ctn'];
-
-                $totalPieces = calculate_base_pieces($cartonQty, $packQty, $pcsQty, $packsPerCtn, $pcsPerPack);
-                $cartonEquiv = calculate_carton_equivalent($cartonQty, $packQty, $pcsQty, $packsPerCtn, $pcsPerPack);
-
-                // If Free Loose Pieces scheme is active, loose pieces are not charged
-                $billablePcs = $freeLoosePieces ? 0 : $pcsQty;
-                $billableBasePieces = calculate_base_pieces($cartonQty, $packQty, $billablePcs, $packsPerCtn, $pcsPerPack);
-                $billableCartons    = calculate_carton_equivalent($cartonQty, $packQty, $billablePcs, $packsPerCtn, $pcsPerPack);
-
-                // Determine effective rate if not provided or zero
-                if ($rate <= 0) {
-                    if ($pricingMode === 'mrp') {
-                        $cRate = (float)($prod['retail_carton_rate'] > 0 ? $prod['retail_carton_rate'] : ($prod['retail_rate'] > 0 ? $prod['retail_rate'] : ($prod['carton_rate'] ?: $prod['wholesale_rate'])));
-                    } else {
-                        $cRate = (float)($prod['carton_rate'] > 0 ? $prod['carton_rate'] : ($prod['wholesale_rate'] ?: 0));
-                    }
-                    if ($unitCode === 'pcs') {
-                        $rate = (float)($pricingMode === 'mrp' && $prod['retail_piece_rate'] > 0 ? $prod['retail_piece_rate'] : ($prod['piece_rate'] > 0 ? $prod['piece_rate'] : ($pcsPerCtn > 0 ? round($cRate / $pcsPerCtn, 2) : $cRate)));
-                    } elseif ($unitCode === 'pack' || $unitCode === 'pck') {
-                        $rate = $packsPerCtn > 0 ? round($cRate / $packsPerCtn, 2) : $cRate;
-                    } else {
-                        $rate = $cRate;
-                    }
-                }
-
-                if ($unitCode === 'pcs') {
-                    $lineGross = round($billableBasePieces * $rate, 2);
-                    $unitId = 4; // Piece unit
-                } elseif ($unitCode === 'pack' || $unitCode === 'pck') {
-                    $billablePacks = ($cartonQty * $packsPerCtn) + $packQty + ($pcsPerPack > 0 ? ($billablePcs / $pcsPerPack) : 0);
-                    $lineGross = round($billablePacks * $rate, 2);
-                    $unitId = 3; // Packet unit
-                } else {
-                    $lineGross = round($billableCartons * $rate, 2);
-                    $unitId = 1; // Carton unit
-                }
-
-                if ($discountMode === 'subtotal') {
-                    $lineDisc = 0.0;
-                    $discPct = 0.0;
-                    $lineNet = $lineGross;
-                } else {
-                    $lineDisc = round($lineGross * ($discPct / 100), 2);
-                    $lineNet  = round($lineGross - $lineDisc, 2);
-                    $discountTotal += $lineDisc;
-                }
-
-                $grossAmount   += $lineGross;
-                $totalCartons  += $cartonQty;
-                $totalPieces   += $pcsQty;
-                $totalUnits    += $totalPieces;
-
-                $validItems[] = [
-                    'product_id'       => $productId,
-                    'unit_id'          => $unitId,
-                    'carton_qty'       => $cartonQty,
-                    'pack_qty'         => $packQty,
-                    'pcs_qty'          => $pcsQty,
-                    'quantity'         => $totalPieces,
-                    'rate'             => $rate,
-                    'discount_percent' => $discPct,
-                    'discount_amount'  => $lineDisc,
-                    'line_total'       => $lineNet
-                ];
-            }
+            $cartCalc = mobile_prepare_cart_lines(
+                $items,
+                $pricingMode,
+                $discountMode,
+                $freeLoosePieces,
+                $subtotalDiscountPercent,
+                $subtotalDiscountAmount
+            );
+            $validItems    = $cartCalc['items'];
+            $grossAmount   = $cartCalc['gross_amount'];
+            $discountTotal = $cartCalc['discount_total'];
+            $netAmount     = $cartCalc['net_amount'];
+            $totalCartons  = $cartCalc['total_cartons'];
+            $totalUnits    = $cartCalc['total_units'];
 
             if (empty($validItems)) {
                 db()->rollBack();
                 json_error('Order has no valid products with positive quantities.');
             }
-
-            // Apply subtotal discount if subtotal discount mode is chosen
-            if ($discountMode === 'subtotal') {
-                if ($subtotalDiscountAmount > 0) {
-                    $discountTotal = min($grossAmount, $subtotalDiscountAmount);
-                    $subtotalDiscountPercent = $grossAmount > 0 ? round(($discountTotal / $grossAmount) * 100, 2) : 0;
-                } elseif ($subtotalDiscountPercent > 0) {
-                    $discountTotal = round($grossAmount * ($subtotalDiscountPercent / 100), 2);
-                    $subtotalDiscountAmount = $discountTotal;
-                }
-            }
-
-            $netAmount = round(max(0, $grossAmount - $discountTotal), 2);
 
             $stmtOrd = db()->prepare("
                 INSERT INTO orders (
@@ -599,6 +642,296 @@ try {
                 'total_cartons' => round($totalCartons, 2),
                 'total_units'   => round($totalUnits, 0),
                 'items_count'   => count($validItems)
+            ]);
+            break;
+
+        // -------------------------------------------------------------
+        // 3B. CREATE DIRECT BILL / SALES INVOICE FROM MOBILE APP
+        // -------------------------------------------------------------
+        case 'create_direct_invoice':
+            if (!has_any_permission(['mobile_direct_invoice', 'invoices_create'])) {
+                json_error('Permission denied to create direct bills in the Mobile App.', [], 403);
+            }
+
+            $input = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+
+            $customerId  = (int)($input['customer_id'] ?? 0);
+            $bookerId    = (int)($input['booker_id'] ?? 0);
+            $salesmanId  = !empty($input['salesman_id']) ? (int)$input['salesman_id'] : null;
+            $invoiceDate = !empty($input['invoice_date']) ? clean_input($input['invoice_date']) : date('Y-m-d');
+            $paymentType = clean_input($input['payment_type'] ?? 'credit') === 'cash' ? 'cash' : 'credit';
+            $remarks     = clean_input($input['remarks'] ?? 'Direct Bill via Mobile App');
+
+            $pricingMode = has_permission('mobile_order_pricing_mode')
+                ? clean_input($input['pricing_mode'] ?? get_default_pricing_mode())
+                : get_default_pricing_mode();
+            if ($pricingMode !== 'mrp') {
+                $pricingMode = 'wholesale';
+            }
+
+            $discountMode = clean_input($input['discount_mode'] ?? 'item_rate');
+            if ($discountMode !== 'subtotal') {
+                $discountMode = 'item_rate';
+            }
+            $freeLoosePieces         = (has_permission('mobile_order_free_loose') && !empty($input['free_loose_pieces'])) ? 1 : 0;
+            $subtotalDiscountPercent = (float)($input['subtotal_discount_percent'] ?? 0);
+            $subtotalDiscountAmount  = (float)($input['subtotal_discount_amount'] ?? 0);
+
+            $items = $input['items'] ?? [];
+            if ($customerId <= 0) {
+                json_error('Please select a customer / shop.');
+            }
+            if (empty($items) || !is_array($items)) {
+                json_error('Please add at least one product to the bill cart.');
+            }
+
+            $customer = db_fetch_one("SELECT id, area_id, booker_id FROM customers WHERE id = ? AND is_deleted = 0", [$customerId]);
+            if (!$customer) {
+                json_error('Selected customer does not exist.');
+            }
+            if (!can_user_access_customer($customerId)) {
+                json_error('Access denied: This customer is not linked to your Order Booker account.', [], 403);
+            }
+
+            $areaId = (int)$customer['area_id'];
+            if ($scopedBookerId > 0) {
+                $bookerId = $scopedBookerId;
+            } elseif ($bookerId <= 0) {
+                $bookerId = (int)($customer['booker_id'] ?: 1);
+            }
+
+            if ($scopedBookerId === 0 && !$canSwitchMobileStaff && $isFieldOnlyUser) {
+                $mySm = function_exists('get_current_salesman') ? get_current_salesman() : null;
+                $myBk = function_exists('get_current_booker') ? get_current_booker() : null;
+                if ($myBk) {
+                    $bookerId = (int)$myBk['id'];
+                }
+                if ($mySm) {
+                    $salesmanId = (int)$mySm['id'];
+                }
+            }
+
+            $depositAccountId = !empty($input['deposit_account_id'])
+                ? (int)$input['deposit_account_id']
+                : resolve_default_cash_account_id();
+
+            db()->beginTransaction();
+
+            $cartCalc = mobile_prepare_cart_lines(
+                $items,
+                $pricingMode,
+                $discountMode,
+                $freeLoosePieces,
+                $subtotalDiscountPercent,
+                $subtotalDiscountAmount
+            );
+            $validItems    = $cartCalc['items'];
+            $grossTotal    = $cartCalc['gross_amount'];
+            $itemDiscount  = $cartCalc['item_discount'];
+            $extraDiscount = $cartCalc['extra_discount'];
+            $discountTotal = min($grossTotal, $cartCalc['discount_total']);
+            $netTotal      = $cartCalc['net_amount'];
+
+            if (empty($validItems)) {
+                db()->rollBack();
+                json_error('Bill has no valid products with positive quantities.');
+            }
+
+            $invoiceNumber   = generate_document_number(PREFIX_INVOICE, 'sales_invoices', 'invoice_number');
+            $userId          = current_user_id();
+            $paymentStatus   = ($paymentType === 'cash') ? 'paid' : 'unpaid';
+            $paidAmount      = ($paymentType === 'cash') ? $netTotal : 0.00;
+            $creditAmount    = ($paymentType === 'credit') ? $netTotal : 0.00;
+            $invoiceStatus   = ($paymentType === 'cash') ? 'settled' : 'finalized';
+            $reconcileStatus = ($paymentType === 'cash') ? 'settled' : 'pending';
+
+            $customerCurrentBal = function_exists('recalculate_customer_balance')
+                ? recalculate_customer_balance($customerId)
+                : (float)db_fetch_val("SELECT current_balance FROM customers WHERE id = ?", [$customerId]);
+
+            $stmtInv = db()->prepare("
+                INSERT INTO sales_invoices (
+                    invoice_number, invoice_date, customer_id, booker_id, salesman_id, area_id,
+                    pricing_mode, discount_mode, free_loose_pieces, gross_amount, item_discount_amount, extra_discount_amount, subtotal_discount_percent,
+                    net_amount, previous_balance, paid_amount, credit_amount, status, reconciliation_status, payment_status,
+                    remarks, created_by, finalized_at, created_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, NOW(), NOW()
+                )
+            ");
+            $stmtInv->execute([
+                $invoiceNumber, $invoiceDate, $customerId, $bookerId, $salesmanId, $areaId,
+                $pricingMode, $discountMode, $freeLoosePieces, $grossTotal, $itemDiscount, $extraDiscount, $subtotalDiscountPercent,
+                $netTotal, $customerCurrentBal, $paidAmount, $creditAmount, $invoiceStatus, $reconcileStatus, $paymentStatus,
+                $remarks, $userId
+            ]);
+            $invoiceId = (int)db()->lastInsertId();
+
+            $pharmaActive = function_exists('is_pharma_feature_enabled') && is_pharma_feature_enabled();
+            if ($pharmaActive) {
+                $stmtInvItem = db()->prepare("
+                    INSERT INTO sales_invoice_items (
+                        invoice_id, product_id, unit_id, carton_qty, pack_qty, pcs_qty,
+                        quantity, rate, discount_percent, discount_amount, line_total,
+                        batch_id, batch_no, expiry_date, created_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, NOW()
+                    )
+                ");
+            } else {
+                $stmtInvItem = db()->prepare("
+                    INSERT INTO sales_invoice_items (
+                        invoice_id, product_id, unit_id, carton_qty, pack_qty, pcs_qty,
+                        quantity, rate, discount_percent, discount_amount, line_total, created_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, NOW()
+                    )
+                ");
+            }
+
+            foreach ($validItems as $vi) {
+                $qtyOut    = (float)$vi['quantity'];
+                $lineTot   = (float)$vi['line_total'];
+                $pieceCost = $qtyOut > 0 ? round($lineTot / $qtyOut, 6) : 0;
+
+                $movId = record_stock_movement([
+                    'product_id'          => $vi['product_id'],
+                    'warehouse_id'        => 1,
+                    'movement_type'       => 'sales_dispatch',
+                    'reference_type'      => 'invoice',
+                    'reference_id'        => $invoiceId,
+                    'qty_in'              => 0,
+                    'qty_out'             => $qtyOut,
+                    'unit_cost'           => $pieceCost,
+                    'total_cost'          => $lineTot,
+                    'remarks'             => "Stock dispatch for Mobile Direct Bill #{$invoiceNumber}",
+                    'condition_type'      => 'saleable',
+                    'batch_id'            => $vi['batch_id'] ?? null,
+                    'batch_no'            => $vi['batch_no'] ?? null,
+                    'expiry_date'         => $vi['expiry_date'] ?? null,
+                    'allow_expired_batch' => ($pharmaActive && pharma_expired_sale_policy() === 'warn'),
+                ]);
+
+                if ($pharmaActive) {
+                    $bId = $vi['batch_id'];
+                    $bNo = $vi['batch_no'];
+                    $eDt = $vi['expiry_date'];
+                    if (empty($bId) && $movId > 0) {
+                        $mRow = db_fetch_one("SELECT batch_id, batch_no, expiry_date FROM stock_movements WHERE id = ?", [$movId]);
+                        if ($mRow) {
+                            $bId = $mRow['batch_id'] ? (int)$mRow['batch_id'] : null;
+                            $bNo = $mRow['batch_no'] ?: null;
+                            $eDt = $mRow['expiry_date'] ?: null;
+                        }
+                    }
+                    $stmtInvItem->execute([
+                        $invoiceId, $vi['product_id'], $vi['unit_id'],
+                        $vi['carton_qty'], $vi['pack_qty'], $vi['pcs_qty'],
+                        $vi['quantity'], $vi['rate'], $vi['discount_percent'],
+                        $vi['discount_amount'], $vi['line_total'],
+                        $bId, $bNo, $eDt
+                    ]);
+                } else {
+                    $stmtInvItem->execute([
+                        $invoiceId, $vi['product_id'], $vi['unit_id'],
+                        $vi['carton_qty'], $vi['pack_qty'], $vi['pcs_qty'],
+                        $vi['quantity'], $vi['rate'], $vi['discount_percent'],
+                        $vi['discount_amount'], $vi['line_total']
+                    ]);
+                }
+            }
+
+            if ($paymentType === 'credit') {
+                update_customer_balance($customerId, $netTotal, 'increase');
+                $glLines = [
+                    [
+                        'account_id'  => 1020,
+                        'debit'       => $netTotal,
+                        'credit'      => 0,
+                        'party_type'  => 'customer',
+                        'party_id'    => $customerId,
+                        'description' => "Mobile credit sale invoice #{$invoiceNumber}"
+                    ]
+                ];
+                if ($discountTotal > 0) {
+                    $glLines[] = [
+                        'account_id'  => 4020,
+                        'debit'       => $discountTotal,
+                        'credit'      => 0,
+                        'party_type'  => null,
+                        'party_id'    => null,
+                        'description' => "Sales discount allowed on mobile invoice #{$invoiceNumber}"
+                    ];
+                }
+                $glLines[] = [
+                    'account_id'  => 4010,
+                    'debit'       => 0,
+                    'credit'      => $grossTotal,
+                    'party_type'  => null,
+                    'party_id'    => null,
+                    'description' => "Gross sales mobile invoice #{$invoiceNumber}"
+                ];
+                post_journal_entry([
+                    'entry_date'     => $invoiceDate,
+                    'reference_type' => 'sales_invoice',
+                    'reference_id'   => $invoiceId,
+                    'narration'      => "Mobile Direct Credit Sale Invoice #{$invoiceNumber}",
+                    'created_by'     => $userId
+                ], $glLines);
+            } else {
+                $glLines = [
+                    [
+                        'account_id'  => $depositAccountId,
+                        'debit'       => $netTotal,
+                        'credit'      => 0,
+                        'description' => "Spot payment received for mobile invoice #{$invoiceNumber}"
+                    ]
+                ];
+                if ($discountTotal > 0) {
+                    $glLines[] = [
+                        'account_id'  => 4020,
+                        'debit'       => $discountTotal,
+                        'credit'      => 0,
+                        'description' => "Sales discount allowed on mobile spot invoice #{$invoiceNumber}"
+                    ];
+                }
+                $glLines[] = [
+                    'account_id'  => 4010,
+                    'debit'       => 0,
+                    'credit'      => $grossTotal,
+                    'description' => "Gross sales mobile invoice #{$invoiceNumber}"
+                ];
+                post_journal_entry([
+                    'entry_date'     => $invoiceDate,
+                    'reference_type' => 'sales_invoice',
+                    'reference_id'   => $invoiceId,
+                    'narration'      => "Mobile Direct Spot Sale Invoice #{$invoiceNumber}",
+                    'created_by'     => $userId
+                ], $glLines);
+            }
+
+            if (function_exists('log_audit')) {
+                log_audit('create_invoice', 'invoices', $invoiceId, "Mobile Direct Invoice #{$invoiceNumber} ({$paymentType})");
+            }
+
+            db()->commit();
+
+            json_success("Bill #{$invoiceNumber} created successfully!", [
+                'invoice_id'     => $invoiceId,
+                'invoice_number' => $invoiceNumber,
+                'payment_type'   => $paymentType,
+                'pricing_mode'   => $pricingMode,
+                'gross_amount'   => $grossTotal,
+                'discount'       => $discountTotal,
+                'net_amount'     => $netTotal,
+                'items_count'    => count($validItems),
+                'print_url'      => APP_URL . '/modules/invoices/print.php?id=' . $invoiceId
             ]);
             break;
 

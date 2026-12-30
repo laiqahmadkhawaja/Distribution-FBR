@@ -45,6 +45,7 @@ $mobIsBookerScoped      = is_booker_scoped_user();
 $mobScopedBookerId      = get_scoped_booker_id();
 $mobCanHomeKpis         = has_permission('mobile_home_kpis');
 $mobCanOrderBook        = has_permission('mobile_order_book');
+$mobCanDirectInvoice    = has_any_permission(['mobile_direct_invoice', 'invoices_create']);
 $mobCanPricingMode      = has_permission('mobile_order_pricing_mode');
 $mobCanFreeLoose        = has_permission('mobile_order_free_loose');
 $mobCanBookerAnalytics  = has_permission('mobile_booker_analytics');
@@ -66,6 +67,7 @@ $mobCanSwitchStaff      = !$mobIsBookerScoped && (has_permission('mobile_switch_
 $mobilePermissionsPayload = [
     'home_kpis'         => $mobCanHomeKpis,
     'order_book'        => $mobCanOrderBook,
+    'direct_invoice'    => $mobCanDirectInvoice,
     'order_pricing'     => $mobCanPricingMode,
     'order_free_loose'  => $mobCanFreeLoose,
     'booker_analytics'  => $mobCanBookerAnalytics,
@@ -1931,6 +1933,20 @@ $navCount = 1 + ($mobCanOrderBook ? 1 : 0) + ($mobCanCustomerLedger ? 1 : 0) + (
         <button class="btn-app-success" id="btnPlaceOrder" onclick="submitOrderBooking()">
             <i class="bi bi-check-circle me-1"></i> Confirm & Place Order
         </button>
+        <?php if ($mobCanDirectInvoice): ?>
+        <div class="mt-2 pt-2 border-top">
+            <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+                <label class="form-label small fw-bold mb-0">Direct Bill Payment:</label>
+                <select class="form-select form-select-sm w-auto fw-semibold" id="cartDirectBillPaymentType">
+                    <option value="credit">Credit (Udhaar)</option>
+                    <option value="cash">Cash (Spot Paid)</option>
+                </select>
+            </div>
+            <button class="btn btn-primary w-100 fw-bold py-2" id="btnCreateDirectBill" onclick="submitDirectInvoice()">
+                <i class="bi bi-receipt-cutoff me-1"></i> Create Direct Bill (Invoice)
+            </button>
+        </div>
+        <?php endif; ?>
     </div>
 </div>
 
@@ -3081,6 +3097,85 @@ async function submitOrderBooking() {
     } finally {
         btn.disabled = false;
         btn.innerHTML = '<i class="bi bi-check-circle me-1"></i> Confirm & Place Order';
+    }
+}
+
+async function submitDirectInvoice() {
+    if (!APP_STATE.selectedCustomerId) {
+        showToast("Please select a customer shop first.");
+        return;
+    }
+    const keys = Object.keys(APP_STATE.cart);
+    if (keys.length === 0) {
+        showToast("Cart is empty.");
+        return;
+    }
+
+    const btn = document.getElementById('btnCreateDirectBill');
+    if (!btn) return;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Creating Bill...';
+
+    const billItems = keys.map(pid => {
+        const p = APP_STATE.products.find(item => item.id == pid);
+        const item = APP_STATE.cart[pid];
+        const rates = getProductRates(p, APP_STATE.pricingMode);
+        return {
+            product_id: parseInt(pid),
+            unit: 'ctn',
+            carton_qty: parseFloat(item.carton_qty) || 0,
+            pack_qty: parseFloat(item.pack_qty) || 0,
+            pcs_qty: parseFloat(item.pcs_qty) || 0,
+            rate: rates.carton_rate,
+            discount_percent: APP_STATE.discountMode === 'item_rate' ? (parseFloat(item.discount_percent) || 0) : 0
+        };
+    });
+
+    const paySelect = document.getElementById('cartDirectBillPaymentType');
+    const paymentType = paySelect ? paySelect.value : 'credit';
+
+    const payload = {
+        customer_id: APP_STATE.selectedCustomerId,
+        salesman_id: APP_STATE.activeSalesmanId,
+        booker_id: APP_STATE.activeBookerId,
+        payment_type: paymentType,
+        pricing_mode: APP_STATE.pricingMode,
+        discount_mode: APP_STATE.discountMode,
+        free_loose_pieces: APP_STATE.freeLoosePieces,
+        subtotal_discount_percent: APP_STATE.subtotalDiscountPercent,
+        subtotal_discount_amount: APP_STATE.subtotalDiscountAmount,
+        invoice_date: '<?= date('Y-m-d') ?>',
+        remarks: document.getElementById('cartRemarksInput').value || 'Direct Bill via Mobile App',
+        items: billItems
+    };
+
+    try {
+        const res = await fetch(APP_CONFIG.apiUrl + '?action=create_direct_invoice', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const json = await res.json();
+
+        if (json.success) {
+            showToast("Bill #" + json.data.invoice_number + " created (" + json.data.payment_type.toUpperCase() + ")!");
+            APP_STATE.cart = {};
+            renderProducts();
+            updateCartBar();
+            closeCartModal();
+            loadDailySummary();
+            if (json.data.print_url) {
+                window.open(json.data.print_url, '_blank');
+            }
+        } else {
+            showToast("Error: " + (json.message || "Failed to create direct bill."));
+        }
+    } catch (err) {
+        console.error(err);
+        showToast("Unable to reach server.");
+    } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="bi bi-receipt-cutoff me-1"></i> Create Direct Bill (Invoice)';
     }
 }
 
