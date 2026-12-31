@@ -27,7 +27,15 @@ if (session_status() === PHP_SESSION_NONE) {
     ini_set('session.gc_maxlifetime', (string)$lifetime);
     ini_set('session.use_strict_mode', '1');
     ini_set('session.use_only_cookies', '1');
-    
+
+    $dmsSessionDir = STORAGE_PATH . DIRECTORY_SEPARATOR . 'sessions';
+    if (!is_dir($dmsSessionDir)) {
+        @mkdir($dmsSessionDir, 0750, true);
+    }
+    if (is_dir($dmsSessionDir) && is_writable($dmsSessionDir)) {
+        @session_save_path($dmsSessionDir);
+    }
+
     $isSecure = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (isset($_SERVER['SERVER_PORT']) && $_SERVER['SERVER_PORT'] == 443);
     
     session_set_cookie_params([
@@ -40,6 +48,14 @@ if (session_status() === PHP_SESSION_NONE) {
     ]);
     
     session_start();
+}
+
+// Periodically update session timestamp so PHP's session.lazy_write keeps active sessions alive
+if (PHP_SAPI !== 'cli' && !empty($_SESSION['user_id'])) {
+    $nowTs = time();
+    if (empty($_SESSION['_last_active_at']) || ($nowTs - (int)$_SESSION['_last_active_at']) >= 60) {
+        $_SESSION['_last_active_at'] = $nowTs;
+    }
 }
 
 // Global Exception & Error Handler to prevent raw leaks

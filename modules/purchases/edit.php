@@ -121,19 +121,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $subtotalDiscountPercent = (float)($_POST['subtotal_discount_percent'] ?? 0);
     $subtotalDiscountAmount  = (float)($_POST['subtotal_discount_amount'] ?? 0);
 
-    // Support both fast cart array format and legacy items table format
-    $itemProductIds = $_POST['item_product_id'] ?? [];
-    $itemCartonQtys = $_POST['item_carton_qty'] ?? [];
-    $itemPackQtys   = $_POST['item_pack_qty'] ?? [];
-    $itemPcsQtys    = $_POST['item_pcs_qty'] ?? [];
-    $itemUnits      = $_POST['item_unit'] ?? [];
-    $itemRates      = $_POST['item_rate'] ?? [];
-    $itemDiscounts  = $_POST['item_discount_percent'] ?? [];
+    // Decode packed JSON cart first (avoids PHP max_input_vars=1000 limit on 100+ item POs), with legacy array fallback
+    $postedRows = extract_purchase_order_post_items($_POST);
 
     if ($supplierId <= 0) {
         $errors[] = "Please select a supplier / manufacturer.";
     }
-    if (empty($itemProductIds)) {
+    if (empty($postedRows)) {
         $errors[] = "Please add at least one product to the purchase order cart.";
     }
 
@@ -144,14 +138,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $totalPieces = 0.0;
     $totalUnits = 0.0;
 
-    foreach ($itemProductIds as $idx => $pid) {
-        $prodId    = (int)$pid;
-        $cartonQty = (float)($itemCartonQtys[$idx] ?? 0);
-        $packQty   = (float)($itemPackQtys[$idx] ?? 0);
-        $pcsQty    = (float)($itemPcsQtys[$idx] ?? 0);
-        $unitCode  = strtolower(trim((string)($itemUnits[$idx] ?? 'ctn')));
-        $rate      = (float)($itemRates[$idx] ?? 0);
-        $discPct   = (float)($itemDiscounts[$idx] ?? 0);
+    foreach ($postedRows as $row) {
+        $prodId    = (int)($row['product_id'] ?? 0);
+        $cartonQty = (float)($row['carton_qty'] ?? 0);
+        $packQty   = (float)($row['pack_qty'] ?? 0);
+        $pcsQty    = (float)($row['pcs_qty'] ?? 0);
+        $unitCode  = strtolower(trim((string)($row['unit'] ?? 'ctn')));
+        $rate      = (float)($row['rate'] ?? 0);
+        $discPct   = (float)($row['discount_percent'] ?? 0);
 
         if ($prodId <= 0 || ($cartonQty <= 0 && $packQty <= 0 && $pcsQty <= 0)) {
             continue;
@@ -389,6 +383,7 @@ require_once INCLUDES_PATH . '/topbar.php';
         <form method="POST" action="<?= APP_URL ?>/modules/purchases/edit.php?id=<?= $id ?>" id="poForm" autocomplete="off">
             <input type="hidden" name="id" value="<?= $id ?>">
             <input type="hidden" name="purchase_number" value="<?= htmlspecialchars($po['purchase_number']) ?>">
+            <input type="hidden" name="cart_items_json" id="cartItemsJsonInput" value="">
 
             <!-- Supplier & Shipment Terms Card -->
             <div class="card border-0 shadow-sm mb-3">
@@ -582,10 +577,10 @@ require_once INCLUDES_PATH . '/topbar.php';
                                     <input type="text" name="remarks" class="form-control form-control-sm" value="<?= htmlspecialchars($po['remarks'] ?? '') ?>" placeholder="Purchase order instructions, bilty terms, or delivery notes...">
                                 </div>
                                 <div class="col-md-5 text-end">
-                                    <button type="submit" name="save_draft" class="btn btn-secondary btn-sm px-3 me-1">
+                                    <button type="submit" name="save_draft" id="btnSavePoDraft" class="btn btn-secondary btn-sm px-3 me-1">
                                         <i class="bi bi-save me-1"></i> Save Draft
                                     </button>
-                                    <button type="submit" name="update_po" class="btn btn-primary btn-sm px-3 fw-bold">
+                                    <button type="submit" name="update_po" id="btnSubmitPoOrder" class="btn btn-primary btn-sm px-3 fw-bold">
                                         <i class="bi bi-check2-circle me-1"></i> Update Order (F9)
                                     </button>
                                 </div>
@@ -717,7 +712,9 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         } else if (e.key === 'F9') {
             e.preventDefault();
-            document.getElementById('poForm').submit();
+            const btn = document.getElementById('btnSubmitPoOrder');
+            if (btn) btn.click();
+            else document.getElementById('poForm').submit();
         } else if (!isInput) {
             const visibleCards = getVisibleCards();
             if (visibleCards.length > 0) {
@@ -1186,7 +1183,7 @@ function renderNewCartRow(productId) {
                    class="form-control form-control-sm text-center fw-bold pos-cart-input" 
                    value="${item.carton_qty}" 
                    oninput="onCartRowChange(${productId})"
-                   onkeydown="onCartInputKeyDown(event, ${productId}, 'carton')" required>
+                   onkeydown="onCartInputKeyDown(event, ${productId}, 'carton')">
         </td>
         <td class="text-center">
             <input type="number" step="1" min="0" name="item_pack_qty[]" id="input_pack_${productId}" 
@@ -1492,6 +1489,32 @@ function recalculateCartSummary() {
     document.getElementById('summaryDiscountAmount').innerText = `<?= DEFAULT_CURRENCY ?> ${discountAmt.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})}`;
     document.getElementById('summaryNetAmount').innerText = `<?= DEFAULT_CURRENCY ?> ${netAmount.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})}`;
 }
+
+document.addEventListener('DOMContentLoaded', function() {
+    const poForm = document.getElementById('poForm');
+    if (poForm) {
+        poForm.addEventListener('submit', function() {
+            const jsonInp = document.getElementById('cartItemsJsonInput');
+            const packed = Object.values(cartItems).map(it => ({
+                product_id: it.product_id,
+                unit: it.unit || 'ctn',
+                carton_qty: parseFloat(it.carton_qty) || 0,
+                pack_qty: parseFloat(it.pack_qty) || 0,
+                pcs_qty: parseFloat(it.pcs_qty) || 0,
+                rate: parseFloat(it.rate) || 0,
+                discount_percent: parseFloat(it.discount_percent) || 0
+            }));
+            if (jsonInp) {
+                jsonInp.value = JSON.stringify(packed);
+                if (packed.length > 0) {
+                    const rowInputs = poForm.querySelectorAll('#cartItemsBody input[name^="item_"], #cartItemsBody select[name^="item_"]');
+                    rowInputs.forEach(el => { el.disabled = true; });
+                    setTimeout(() => { rowInputs.forEach(el => { el.disabled = false; }); }, 500);
+                }
+            }
+        });
+    }
+});
 </script>
 
 <?php

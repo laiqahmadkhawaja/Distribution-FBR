@@ -405,3 +405,71 @@ function recalculate_stock_balance(int $productId, int $warehouseId = 1): void {
     ");
     $stmt->execute([$warehouseId, $productId, $saleable, $damaged, $expired, $total]);
 }
+
+/**
+ * Extract Purchase Order line items from POST cleanly without hitting PHP max_input_vars.
+ * Prefers packed JSON payload (`cart_items_json`) and falls back to legacy array inputs.
+ */
+function extract_purchase_order_post_items(array $post): array {
+    $rows = [];
+
+    if (!empty($post['cart_items_json']) && is_string($post['cart_items_json'])) {
+        $decoded = json_decode($post['cart_items_json'], true);
+        if (is_array($decoded)) {
+            foreach ($decoded as $it) {
+                if (!is_array($it) || empty($it['product_id'])) {
+                    continue;
+                }
+                $rows[] = [
+                    'product_id'       => (int)$it['product_id'],
+                    'carton_qty'       => (float)($it['carton_qty'] ?? 0),
+                    'pack_qty'         => (float)($it['pack_qty'] ?? 0),
+                    'pcs_qty'          => (float)($it['pcs_qty'] ?? 0),
+                    'unit'             => strtolower(trim((string)($it['unit'] ?? 'ctn'))),
+                    'rate'             => (float)($it['rate'] ?? 0),
+                    'discount_percent' => (float)($it['discount_percent'] ?? 0),
+                ];
+            }
+        }
+    }
+
+    if (empty($rows)) {
+        $itemProductIds = $post['item_product_id'] ?? [];
+        $itemCartonQtys = $post['item_carton_qty'] ?? [];
+        $itemPackQtys   = $post['item_pack_qty'] ?? [];
+        $itemPcsQtys    = $post['item_pcs_qty'] ?? [];
+        $itemUnits      = $post['item_unit'] ?? [];
+        $itemRates      = $post['item_rate'] ?? [];
+        $itemDiscounts  = $post['item_discount_percent'] ?? [];
+
+        if (!empty($itemProductIds) && is_array($itemProductIds)) {
+            foreach ($itemProductIds as $idx => $pid) {
+                $rows[] = [
+                    'product_id'       => (int)$pid,
+                    'carton_qty'       => (float)($itemCartonQtys[$idx] ?? 0),
+                    'pack_qty'         => (float)($itemPackQtys[$idx] ?? 0),
+                    'pcs_qty'          => (float)($itemPcsQtys[$idx] ?? 0),
+                    'unit'             => strtolower(trim((string)($itemUnits[$idx] ?? 'ctn'))),
+                    'rate'             => (float)($itemRates[$idx] ?? 0),
+                    'discount_percent' => (float)($itemDiscounts[$idx] ?? 0),
+                ];
+            }
+        } elseif (!empty($post['items']) && is_array($post['items'])) {
+            foreach ($post['items'] as $it) {
+                if (!empty($it['product_id'])) {
+                    $rows[] = [
+                        'product_id'       => (int)$it['product_id'],
+                        'carton_qty'       => (float)($it['carton_qty'] ?? 0),
+                        'pack_qty'         => (float)($it['pack_qty'] ?? 0),
+                        'pcs_qty'          => (float)($it['pcs_qty'] ?? 0),
+                        'unit'             => strtolower(trim((string)($it['unit'] ?? 'ctn'))),
+                        'rate'             => (float)($it['rate'] ?? 0),
+                        'discount_percent' => (float)($it['discount_percent'] ?? ($it['discount_amount'] ?? 0)),
+                    ];
+                }
+            }
+        }
+    }
+
+    return $rows;
+}

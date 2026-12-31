@@ -167,11 +167,11 @@ require_once INCLUDES_PATH . '/topbar.php';
         <div class="card border-0 shadow-sm mb-4">
             <div class="card-body">
                 <form method="GET" action="index.php" class="row g-2 align-items-end">
-                    <div class="col-md-3">
+                    <div class="col-md-2">
                         <label class="form-label small fw-bold">From Date</label>
                         <input type="date" name="start_date" class="form-control form-control-sm" value="<?= htmlspecialchars($startDate) ?>">
                     </div>
-                    <div class="col-md-3">
+                    <div class="col-md-2">
                         <label class="form-label small fw-bold">To Date</label>
                         <input type="date" name="end_date" class="form-control form-control-sm" value="<?= htmlspecialchars($endDate) ?>">
                     </div>
@@ -184,6 +184,17 @@ require_once INCLUDES_PATH . '/topbar.php';
                                     <?= htmlspecialchars($s['supplier_name']) ?>
                                 </option>
                             <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small fw-bold">Status</label>
+                        <select name="status" class="form-select form-select-sm">
+                            <option value="">-- All Statuses --</option>
+                            <option value="draft" <?= $status === 'draft' ? 'selected' : '' ?>>Draft</option>
+                            <option value="ordered" <?= $status === 'ordered' ? 'selected' : '' ?>>Ordered</option>
+                            <option value="partially_received" <?= $status === 'partially_received' ? 'selected' : '' ?>>Partial</option>
+                            <option value="received" <?= $status === 'received' ? 'selected' : '' ?>>Received</option>
+                            <option value="cancelled" <?= $status === 'cancelled' ? 'selected' : '' ?>>Cancelled</option>
                         </select>
                     </div>
                     <div class="col-md-3 d-flex gap-2">

@@ -449,6 +449,69 @@ if (function_exists('is_logged_in') && is_logged_in()
 <?php
     endif;
 endif;
+if (!empty($_SESSION['dms_clear_local_draft_keys']) && is_array($_SESSION['dms_clear_local_draft_keys'])):
+    $clearKeys = array_values(array_unique(array_map('strval', $_SESSION['dms_clear_local_draft_keys'])));
+    unset($_SESSION['dms_clear_local_draft_keys']);
+?>
+<script>
+(function() {
+    var keys = <?= json_encode($clearKeys) ?>;
+    keys.forEach(function(k) {
+        try { localStorage.removeItem(k); } catch (e) {}
+    });
+})();
+</script>
+<?php endif; ?>
+<?php if (function_exists('is_logged_in') && is_logged_in()): ?>
+<script>
+(function() {
+    if (window.__dmsKeepaliveBound) return;
+    window.__dmsKeepaliveBound = true;
+    var pingUrl = <?= json_encode(APP_URL . '/ajax/auth/keepalive.php') ?>;
+    var loginUrl = <?= json_encode(APP_URL . '/login.php') ?>;
+    var lastPingAt = Date.now();
+    var alertShown = false;
+
+    function showSessionWarningBanner() {
+        if (alertShown) return;
+        alertShown = true;
+        var el = document.createElement('div');
+        el.id = 'dmsSessionExpiredBanner';
+        el.className = 'alert alert-warning border-2 border-danger shadow-lg d-flex align-items-center justify-content-between gap-3 no-print';
+        el.style.cssText = 'position:fixed;bottom:48px;right:18px;z-index:9999;max-width:460px;';
+        el.innerHTML = '<div><strong><i class="bi bi-exclamation-triangle-fill text-danger me-1"></i>Session Expired:</strong> Please sign in in a new tab before saving so your unsaved form items are not lost.</div>'
+            + '<a href="' + loginUrl + '" target="_blank" class="btn btn-sm btn-danger fw-bold text-nowrap">Sign In</a>';
+        document.body.appendChild(el);
+    }
+
+    function sendKeepalive() {
+        lastPingAt = Date.now();
+        fetch(pingUrl, {
+            method: 'POST',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+            credentials: 'same-origin'
+        }).then(function(res) {
+            if (res.status === 401) {
+                window.dispatchEvent(new CustomEvent('dms:session-expired'));
+                showSessionWarningBanner();
+            } else if (res.ok && alertShown) {
+                var el = document.getElementById('dmsSessionExpiredBanner');
+                if (el) el.remove();
+                alertShown = false;
+            }
+        }).catch(function() {});
+    }
+
+    setInterval(sendKeepalive, 240000);
+    document.addEventListener('visibilitychange', function() {
+        if (document.visibilityState === 'visible' && (Date.now() - lastPingAt) > 120000) {
+            sendKeepalive();
+        }
+    });
+})();
+</script>
+<?php endif; ?>
+<?php
 require_once INCLUDES_PATH . '/ai_assistant_widget.php';
 require_once INCLUDES_PATH . '/audit_click_tracker.php';
 ?>

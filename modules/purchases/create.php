@@ -47,6 +47,17 @@ $products = db_fetch_all("
 
 $nextPurchaseNumber = generate_document_number(PREFIX_PURCHASE, 'purchase_orders', 'purchase_number');
 $errors = [];
+$postedRestoreCart = [];
+$formSupplierId = $preselectedSupplierId;
+$formOrderDate = date('Y-m-d');
+$formDeliveryDate = '';
+$formSupplierInv = '';
+$formStatus = 'ordered';
+$formDiscountMode = 'item_rate';
+$formFreeLoose = 0;
+$formSubDiscPct = '';
+$formSubDiscAmt = '';
+$formRemarks = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $poNumber     = clean_input($_POST['purchase_number'] ?? $nextPurchaseNumber);
@@ -66,34 +77,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $subtotalDiscountPercent = (float)($_POST['subtotal_discount_percent'] ?? 0);
     $subtotalDiscountAmount  = (float)($_POST['subtotal_discount_amount'] ?? 0);
 
-    // Support both fast cart array format and legacy items table format
-    $itemProductIds = $_POST['item_product_id'] ?? [];
-    $itemCartonQtys = $_POST['item_carton_qty'] ?? [];
-    $itemPackQtys   = $_POST['item_pack_qty'] ?? [];
-    $itemPcsQtys    = $_POST['item_pcs_qty'] ?? [];
-    $itemUnits      = $_POST['item_unit'] ?? [];
-    $itemRates      = $_POST['item_rate'] ?? [];
-    $itemDiscounts  = $_POST['item_discount_percent'] ?? [];
+    $formSupplierId   = $supplierId;
+    $formOrderDate    = $orderDate;
+    $formDeliveryDate = (string)($deliveryDate ?? '');
+    $formSupplierInv  = $supplierInv;
+    $formStatus       = $status;
+    $formDiscountMode = $discountMode;
+    $formFreeLoose    = $freeLoosePieces;
+    $formSubDiscPct   = $subtotalDiscountPercent > 0 ? (string)$subtotalDiscountPercent : '';
+    $formSubDiscAmt   = $subtotalDiscountAmount > 0 ? number_format($subtotalDiscountAmount, 2, '.', '') : '';
+    $formRemarks      = $remarks;
 
-    // Fallback to legacy format if submitted through old form
-    if (empty($itemProductIds) && !empty($_POST['items']) && is_array($_POST['items'])) {
-        foreach ($_POST['items'] as $it) {
-            if (!empty($it['product_id'])) {
-                $itemProductIds[] = $it['product_id'];
-                $itemCartonQtys[] = $it['carton_qty'] ?? 0;
-                $itemPackQtys[]   = $it['pack_qty'] ?? 0;
-                $itemPcsQtys[]    = $it['pcs_qty'] ?? 0;
-                $itemUnits[]      = $it['unit'] ?? 'ctn';
-                $itemRates[]      = $it['rate'] ?? 0;
-                $itemDiscounts[]  = $it['discount_percent'] ?? ($it['discount_amount'] ?? 0);
-            }
-        }
-    }
+    // Decode packed JSON cart first (avoids PHP max_input_vars=1000 limit on 100+ item POs), with legacy array fallback
+    $postedRows = extract_purchase_order_post_items($_POST);
+    $postedRestoreCart = $postedRows;
 
     if ($supplierId <= 0) {
         $errors[] = "Please select a supplier / manufacturer.";
     }
-    if (empty($itemProductIds)) {
+    if (empty($postedRows)) {
         $errors[] = "Please add at least one product to the purchase order cart.";
     }
 
@@ -104,14 +106,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $totalPieces = 0.0;
     $totalUnits = 0.0;
 
-    foreach ($itemProductIds as $idx => $pid) {
-        $prodId    = (int)$pid;
-        $cartonQty = (float)($itemCartonQtys[$idx] ?? 0);
-        $packQty   = (float)($itemPackQtys[$idx] ?? 0);
-        $pcsQty    = (float)($itemPcsQtys[$idx] ?? 0);
-        $unitCode  = strtolower(trim((string)($itemUnits[$idx] ?? 'ctn')));
-        $rate      = (float)($itemRates[$idx] ?? 0);
-        $discPct   = (float)($itemDiscounts[$idx] ?? 0);
+    foreach ($postedRows as $row) {
+        $prodId    = (int)($row['product_id'] ?? 0);
+        $cartonQty = (float)($row['carton_qty'] ?? 0);
+        $packQty   = (float)($row['pack_qty'] ?? 0);
+        $pcsQty    = (float)($row['pcs_qty'] ?? 0);
+        $unitCode  = strtolower(trim((string)($row['unit'] ?? 'ctn')));
+        $rate      = (float)($row['rate'] ?? 0);
+        $discPct   = (float)($row['discount_percent'] ?? 0);
 
         if ($prodId <= 0 || ($cartonQty <= 0 && $packQty <= 0 && $pcsQty <= 0)) {
             continue;
@@ -246,6 +248,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             db()->commit();
+            $_SESSION['dms_clear_local_draft_keys'][] = 'dms_po_create_draft_backup_v1';
             set_flash('success', "Purchase Order <strong>{$poNumber}</strong> created successfully (" . ucfirst($status) . ")!");
             redirect(APP_URL . '/modules/purchases/view.php?id=' . $poId);
 
@@ -296,8 +299,25 @@ require_once INCLUDES_PATH . '/topbar.php';
             </div>
         <?php endif; ?>
 
+        <div id="poDraftRecoveryBanner" class="alert alert-info border border-info shadow-sm d-none align-items-center justify-content-between gap-2 mb-3 py-2 px-3">
+            <div class="small">
+                <i class="bi bi-cloud-check-fill text-primary me-1"></i>
+                <strong>Unsaved Draft Recovered:</strong>
+                <span id="poDraftRecoveryMeta">Found an unsaved local Purchase Order backup.</span>
+            </div>
+            <div class="d-flex gap-2">
+                <button type="button" class="btn btn-sm btn-primary fw-bold" onclick="restorePoLocalBackup()">
+                    <i class="bi bi-arrow-clockwise me-1"></i> Restore Items
+                </button>
+                <button type="button" class="btn btn-sm btn-outline-secondary" onclick="discardPoLocalBackup()">
+                    Discard
+                </button>
+            </div>
+        </div>
+
         <form method="POST" action="<?= APP_URL ?>/modules/purchases/create.php" id="poForm" autocomplete="off">
             <input type="hidden" name="purchase_number" value="<?= e($nextPurchaseNumber) ?>">
+            <input type="hidden" name="cart_items_json" id="cartItemsJsonInput" value="">
 
             <!-- Supplier & Shipment Terms Card -->
             <div class="card border-0 shadow-sm mb-3">
@@ -308,7 +328,7 @@ require_once INCLUDES_PATH . '/topbar.php';
                             <select name="supplier_id" id="supplierSelect" class="form-select form-select-sm" required autofocus>
                                 <option value="">-- Select Supplier --</option>
                                 <?php foreach ($suppliers as $s): ?>
-                                    <option value="<?= $s['id'] ?>" <?= ($preselectedSupplierId === (int)$s['id']) ? 'selected' : '' ?>
+                                    <option value="<?= $s['id'] ?>" <?= ($formSupplierId === (int)$s['id']) ? 'selected' : '' ?>
                                             data-balance="<?= (float)$s['current_balance'] ?>"
                                             data-phone="<?= htmlspecialchars($s['phone'] ?? '') ?>"
                                             data-city="<?= htmlspecialchars($s['city'] ?? '') ?>">
@@ -320,24 +340,24 @@ require_once INCLUDES_PATH . '/topbar.php';
 
                         <div class="col-md-2">
                             <label class="form-label small fw-bold mb-1">Order Date <span class="text-danger">*</span></label>
-                            <input type="date" name="order_date" class="form-control form-control-sm" value="<?= date('Y-m-d') ?>" required>
+                            <input type="date" name="order_date" id="orderDateInput" class="form-control form-control-sm" value="<?= htmlspecialchars($formOrderDate) ?>" required>
                         </div>
 
                         <div class="col-md-2">
                             <label class="form-label small fw-bold mb-1">Expected Delivery</label>
-                            <input type="date" name="expected_delivery_date" class="form-control form-control-sm" value="">
+                            <input type="date" name="expected_delivery_date" id="expectedDeliveryInput" class="form-control form-control-sm" value="<?= htmlspecialchars($formDeliveryDate) ?>">
                         </div>
 
                         <div class="col-md-2">
                             <label class="form-label small fw-bold mb-1">Supplier Bilty / Inv #</label>
-                            <input type="text" name="supplier_invoice_no" class="form-control form-control-sm" placeholder="e.g. BL-9842">
+                            <input type="text" name="supplier_invoice_no" id="supplierInvInput" class="form-control form-control-sm" value="<?= htmlspecialchars($formSupplierInv) ?>" placeholder="e.g. BL-9842">
                         </div>
 
                         <div class="col-md-2">
                             <label class="form-label small fw-bold mb-1">Order Status</label>
                             <select name="status" id="orderStatusSelect" class="form-select form-select-sm">
-                                <option value="ordered" selected>Ordered (Confirmed)</option>
-                                <option value="draft">Draft (Preparing)</option>
+                                <option value="ordered" <?= $formStatus === 'ordered' ? 'selected' : '' ?>>Ordered (Confirmed)</option>
+                                <option value="draft" <?= $formStatus === 'draft' ? 'selected' : '' ?>>Draft (Preparing)</option>
                             </select>
                         </div>
 
@@ -408,29 +428,29 @@ require_once INCLUDES_PATH . '/topbar.php';
                             <div class="d-flex align-items-center flex-wrap gap-3">
                                 <span class="small fw-bold text-secondary"><i class="bi bi-tag-fill me-1 text-primary"></i> Discount:</span>
                                 <div class="form-check form-check-inline m-0">
-                                    <input class="form-check-input cursor-pointer" type="radio" name="discount_mode" id="discountModeItem" value="item_rate" checked onchange="onDiscountModeChange()">
+                                    <input class="form-check-input cursor-pointer" type="radio" name="discount_mode" id="discountModeItem" value="item_rate" <?= $formDiscountMode !== 'subtotal' ? 'checked' : '' ?> onchange="onDiscountModeChange()">
                                     <label class="form-check-label small fw-semibold cursor-pointer" for="discountModeItem">Discount from per item rate</label>
                                 </div>
                                 <div class="form-check form-check-inline m-0">
-                                    <input class="form-check-input cursor-pointer" type="radio" name="discount_mode" id="discountModeSubtotal" value="subtotal" onchange="onDiscountModeChange()">
+                                    <input class="form-check-input cursor-pointer" type="radio" name="discount_mode" id="discountModeSubtotal" value="subtotal" <?= $formDiscountMode === 'subtotal' ? 'checked' : '' ?> onchange="onDiscountModeChange()">
                                     <label class="form-check-label small fw-semibold cursor-pointer" for="discountModeSubtotal">Discount from subtotal</label>
                                 </div>
                                 <div class="form-check form-switch m-0 d-inline-flex align-items-center gap-2 border-start ps-3 ms-2">
-                                    <input class="form-check-input cursor-pointer" type="checkbox" role="switch" name="free_loose_pieces" id="freeLoosePiecesToggle" value="1" onchange="onFreeLoosePiecesChange()">
+                                    <input class="form-check-input cursor-pointer" type="checkbox" role="switch" name="free_loose_pieces" id="freeLoosePiecesToggle" value="1" <?= $formFreeLoose ? 'checked' : '' ?> onchange="onFreeLoosePiecesChange()">
                                     <label class="form-check-label small fw-bold text-success cursor-pointer" for="freeLoosePiecesToggle" title="Trade Scheme: Loose pieces will be free (Rs 0) in bill total, but will be received in stock">
                                         <i class="bi bi-gift-fill me-1 text-warning"></i> Free Loose Pieces Scheme
                                     </label>
                                 </div>
                             </div>
-                            <div id="subtotalDiscountInputs" class="d-none align-items-center gap-2">
+                            <div id="subtotalDiscountInputs" class="<?= $formDiscountMode === 'subtotal' ? 'd-flex' : 'd-none' ?> align-items-center gap-2">
                                 <span class="small fw-bold text-navy">Subtotal Disc:</span>
                                 <div class="input-group input-group-sm" style="width: 110px;">
-                                    <input type="number" step="0.01" min="0" max="100" name="subtotal_discount_percent" id="subtotalDiscountPercent" class="form-control form-control-sm text-end" placeholder="0" oninput="onSubtotalPercentChange()">
+                                    <input type="number" step="0.01" min="0" max="100" name="subtotal_discount_percent" id="subtotalDiscountPercent" class="form-control form-control-sm text-end" value="<?= htmlspecialchars($formSubDiscPct) ?>" placeholder="0" oninput="onSubtotalPercentChange()">
                                     <span class="input-group-text small">%</span>
                                 </div>
                                 <div class="input-group input-group-sm" style="width: 140px;">
                                     <span class="input-group-text small">Rs</span>
-                                    <input type="number" step="0.01" min="0" name="subtotal_discount_amount" id="subtotalDiscountAmount" class="form-control form-control-sm text-end" placeholder="0.00" oninput="onSubtotalAmountChange()">
+                                    <input type="number" step="0.01" min="0" name="subtotal_discount_amount" id="subtotalDiscountAmount" class="form-control form-control-sm text-end" value="<?= htmlspecialchars($formSubDiscAmt) ?>" placeholder="0.00" oninput="onSubtotalAmountChange()">
                                 </div>
                             </div>
                         </div>
@@ -485,13 +505,13 @@ require_once INCLUDES_PATH . '/topbar.php';
 
                             <div class="row g-2 align-items-center">
                                 <div class="col-md-7">
-                                    <input type="text" name="remarks" class="form-control form-control-sm" placeholder="Purchase order instructions, bilty terms, or delivery notes...">
+                                    <input type="text" name="remarks" id="remarksInput" class="form-control form-control-sm" value="<?= htmlspecialchars($formRemarks) ?>" placeholder="Purchase order instructions, bilty terms, or delivery notes...">
                                 </div>
                                 <div class="col-md-5 text-end">
-                                    <button type="submit" name="save_draft" class="btn btn-secondary btn-sm px-3 me-1">
+                                    <button type="submit" name="save_draft" id="btnSavePoDraft" class="btn btn-secondary btn-sm px-3 me-1">
                                         <i class="bi bi-save me-1"></i> Save Draft
                                     </button>
-                                    <button type="submit" name="confirm_now" class="btn btn-primary btn-sm px-3 fw-bold">
+                                    <button type="submit" name="confirm_now" id="btnSubmitPoOrder" class="btn btn-primary btn-sm px-3 fw-bold">
                                         <i class="bi bi-check2-circle me-1"></i> Submit Order (F9)
                                     </button>
                                 </div>
@@ -618,7 +638,9 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         } else if (e.key === 'F9') {
             e.preventDefault();
-            document.getElementById('poForm').submit();
+            const btn = document.getElementById('btnSubmitPoOrder');
+            if (btn) btn.click();
+            else document.getElementById('poForm').submit();
         } else if (!isInput) {
             const visibleCards = getVisibleCards();
             if (visibleCards.length > 0) {
@@ -1023,7 +1045,7 @@ function renderNewCartRow(productId) {
                    class="form-control form-control-sm text-center fw-bold pos-cart-input" 
                    value="${item.carton_qty}" 
                    oninput="onCartRowChange(${productId})"
-                   onkeydown="onCartInputKeyDown(event, ${productId}, 'carton')" required>
+                   onkeydown="onCartInputKeyDown(event, ${productId}, 'carton')">
         </td>
         <td class="text-center">
             <input type="number" step="1" min="0" name="item_pack_qty[]" id="input_pack_${productId}" 
@@ -1316,7 +1338,220 @@ function recalculateCartSummary() {
     document.getElementById('summaryTotalPieces').innerText = `${totalPieces} Pcs`;
     document.getElementById('summaryDiscountAmount').innerText = `<?= DEFAULT_CURRENCY ?> ${discountAmt.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})}`;
     document.getElementById('summaryNetAmount').innerText = `<?= DEFAULT_CURRENCY ?> ${netAmount.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})}`;
+    if (typeof schedulePoLocalBackup === 'function') {
+        schedulePoLocalBackup();
+    }
 }
+
+// ============================================================================
+// Large-Cart Submit Serialization (bypasses PHP max_input_vars) & Local Draft Backup
+// ============================================================================
+const PO_DRAFT_STORAGE_KEY = 'dms_po_create_draft_backup_v1';
+const PO_RESTORE_POSTED_ITEMS = <?= json_encode($postedRestoreCart) ?>;
+let _poBackupTimer = null;
+
+function buildPoDraftSnapshot() {
+    const items = Object.values(cartItems).map(it => ({
+        product_id: it.product_id,
+        unit: it.unit || 'ctn',
+        carton_qty: parseFloat(it.carton_qty) || 0,
+        pack_qty: parseFloat(it.pack_qty) || 0,
+        pcs_qty: parseFloat(it.pcs_qty) || 0,
+        rate: parseFloat(it.rate) || 0,
+        discount_percent: parseFloat(it.discount_percent) || 0
+    }));
+    return {
+        saved_at: Date.now(),
+        supplier_id: document.getElementById('supplierSelect')?.value || '',
+        order_date: document.getElementById('orderDateInput')?.value || '',
+        expected_delivery_date: document.getElementById('expectedDeliveryInput')?.value || '',
+        supplier_invoice_no: document.getElementById('supplierInvInput')?.value || '',
+        status: document.getElementById('orderStatusSelect')?.value || 'ordered',
+        discount_mode: getDiscountMode(),
+        free_loose_pieces: isFreeLoosePiecesActive() ? 1 : 0,
+        subtotal_discount_percent: document.getElementById('subtotalDiscountPercent')?.value || '',
+        subtotal_discount_amount: document.getElementById('subtotalDiscountAmount')?.value || '',
+        remarks: document.getElementById('remarksInput')?.value || '',
+        items
+    };
+}
+
+function savePoLocalBackupNow() {
+    try {
+        const snap = buildPoDraftSnapshot();
+        if (!snap.items.length) return;
+        localStorage.setItem(PO_DRAFT_STORAGE_KEY, JSON.stringify(snap));
+    } catch (e) {}
+}
+
+function schedulePoLocalBackup() {
+    clearTimeout(_poBackupTimer);
+    _poBackupTimer = setTimeout(savePoLocalBackupNow, 350);
+}
+
+function discardPoLocalBackup() {
+    try { localStorage.removeItem(PO_DRAFT_STORAGE_KEY); } catch (e) {}
+    const banner = document.getElementById('poDraftRecoveryBanner');
+    if (banner) {
+        banner.classList.add('d-none');
+        banner.classList.remove('d-flex');
+    }
+}
+
+function applyPoSnapshotItems(rows) {
+    if (!Array.isArray(rows) || !rows.length) return;
+    rows.forEach(r => {
+        const pid = parseInt(r.product_id, 10);
+        const prod = productMap[pid];
+        if (!prod) return;
+        const packsPerCtn = parseFloat(prod.carton_qty) > 0 ? parseFloat(prod.carton_qty) : 1;
+        const pcsPerPack  = parseFloat(prod.pack_qty) > 0 ? parseFloat(prod.pack_qty) : 1;
+        const pcsPerCtn   = packsPerCtn * pcsPerPack;
+        const cartonRate  = parseFloat(prod.purchase_carton_rate) || parseFloat(prod.carton_rate) || parseFloat(prod.cost_price > 0 ? prod.cost_price : prod.wholesale_rate) || 0;
+        const packRate    = packsPerCtn > 0 ? (cartonRate / packsPerCtn) : cartonRate;
+        const pieceRate   = parseFloat(prod.purchase_piece_rate) || (pcsPerCtn > 0 ? cartonRate / pcsPerCtn : cartonRate);
+
+        const unit = ['ctn', 'pack', 'pcs'].includes(String(r.unit || '').toLowerCase()) ? String(r.unit).toLowerCase() : 'ctn';
+        const ctnQ = parseFloat(r.carton_qty) || 0;
+        const pckQ = parseFloat(r.pack_qty) || 0;
+        const pcsQ = parseFloat(r.pcs_qty) || 0;
+        const rateVal = parseFloat(r.rate) || (unit === 'pcs' ? pieceRate : (unit === 'pack' ? packRate : cartonRate));
+
+        if (!cartItems[pid]) {
+            cartItems[pid] = {
+                product_id: pid,
+                product_name: prod.product_name,
+                product_code: prod.product_code,
+                packs_per_ctn: packsPerCtn,
+                pcs_per_pack: pcsPerPack,
+                pcs_per_ctn: pcsPerCtn,
+                unit: unit,
+                carton_rate: unit === 'ctn' ? rateVal : cartonRate,
+                pack_rate: unit === 'pack' ? rateVal : packRate,
+                piece_rate: unit === 'pcs' ? rateVal : pieceRate,
+                carton_qty: ctnQ,
+                pack_qty: pckQ,
+                pcs_qty: pcsQ,
+                rate: rateVal,
+                discount_percent: parseFloat(r.discount_percent) || 0,
+                line_total: 0
+            };
+            renderNewCartRow(pid);
+        } else {
+            cartItems[pid].unit = unit;
+            cartItems[pid].carton_qty = ctnQ;
+            cartItems[pid].pack_qty = pckQ;
+            cartItems[pid].pcs_qty = pcsQ;
+            cartItems[pid].rate = rateVal;
+            cartItems[pid].discount_percent = parseFloat(r.discount_percent) || 0;
+            updateCartRow(pid);
+        }
+        updateCardBadge(pid);
+    });
+    recalculateAllRows();
+    recalculateCartSummary();
+}
+
+function restorePoLocalBackup() {
+    let raw = null;
+    try { raw = localStorage.getItem(PO_DRAFT_STORAGE_KEY); } catch (e) {}
+    if (!raw) return;
+    try {
+        const snap = JSON.parse(raw);
+        const supEl = document.getElementById('supplierSelect');
+        if (supEl && snap.supplier_id) {
+            supEl.value = String(snap.supplier_id);
+            supEl.dispatchEvent(new Event('change'));
+        }
+        if (snap.order_date && document.getElementById('orderDateInput')) document.getElementById('orderDateInput').value = snap.order_date;
+        if (snap.expected_delivery_date && document.getElementById('expectedDeliveryInput')) document.getElementById('expectedDeliveryInput').value = snap.expected_delivery_date;
+        if (snap.supplier_invoice_no && document.getElementById('supplierInvInput')) document.getElementById('supplierInvInput').value = snap.supplier_invoice_no;
+        if (snap.status && document.getElementById('orderStatusSelect')) document.getElementById('orderStatusSelect').value = snap.status;
+        if (snap.remarks && document.getElementById('remarksInput')) document.getElementById('remarksInput').value = snap.remarks;
+        if (document.getElementById('freeLoosePiecesToggle')) document.getElementById('freeLoosePiecesToggle').checked = !!snap.free_loose_pieces;
+        if (snap.discount_mode === 'subtotal' && document.getElementById('discountModeSubtotal')) {
+            document.getElementById('discountModeSubtotal').checked = true;
+        } else if (document.getElementById('discountModeItem')) {
+            document.getElementById('discountModeItem').checked = true;
+        }
+        if (snap.subtotal_discount_percent && document.getElementById('subtotalDiscountPercent')) document.getElementById('subtotalDiscountPercent').value = snap.subtotal_discount_percent;
+        if (snap.subtotal_discount_amount && document.getElementById('subtotalDiscountAmount')) document.getElementById('subtotalDiscountAmount').value = snap.subtotal_discount_amount;
+
+        applyPoSnapshotItems(snap.items || []);
+        onDiscountModeChange();
+
+        const banner = document.getElementById('poDraftRecoveryBanner');
+        if (banner) {
+            banner.classList.add('d-none');
+            banner.classList.remove('d-flex');
+        }
+    } catch (e) {}
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+    const poForm = document.getElementById('poForm');
+    if (poForm) {
+        ['supplierSelect', 'orderDateInput', 'expectedDeliveryInput', 'supplierInvInput', 'orderStatusSelect', 'remarksInput', 'subtotalDiscountPercent', 'subtotalDiscountAmount'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.addEventListener('change', schedulePoLocalBackup);
+        });
+
+        poForm.addEventListener('submit', function() {
+            savePoLocalBackupNow();
+            const jsonInp = document.getElementById('cartItemsJsonInput');
+            const packed = Object.values(cartItems).map(it => ({
+                product_id: it.product_id,
+                unit: it.unit || 'ctn',
+                carton_qty: parseFloat(it.carton_qty) || 0,
+                pack_qty: parseFloat(it.pack_qty) || 0,
+                pcs_qty: parseFloat(it.pcs_qty) || 0,
+                rate: parseFloat(it.rate) || 0,
+                discount_percent: parseFloat(it.discount_percent) || 0
+            }));
+            if (jsonInp) {
+                jsonInp.value = JSON.stringify(packed);
+                // Disable per-row item inputs on submit so PHP max_input_vars=1000 is never exceeded
+                if (packed.length > 0) {
+                    const rowInputs = poForm.querySelectorAll('#cartItemsBody input[name^="item_"], #cartItemsBody select[name^="item_"]');
+                    rowInputs.forEach(el => { el.disabled = true; });
+                    setTimeout(() => { rowInputs.forEach(el => { el.disabled = false; }); }, 500);
+                }
+            }
+        });
+    }
+
+    if (Array.isArray(PO_RESTORE_POSTED_ITEMS) && PO_RESTORE_POSTED_ITEMS.length > 0) {
+        applyPoSnapshotItems(PO_RESTORE_POSTED_ITEMS);
+        onDiscountModeChange();
+    } else {
+        try {
+            const raw = localStorage.getItem(PO_DRAFT_STORAGE_KEY);
+            if (raw) {
+                const snap = JSON.parse(raw);
+                if (snap && Array.isArray(snap.items) && snap.items.length > 0) {
+                    const dt = snap.saved_at ? new Date(snap.saved_at) : null;
+                    const timeStr = dt ? dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+                    let supLabel = '';
+                    const supEl = document.getElementById('supplierSelect');
+                    if (supEl && snap.supplier_id) {
+                        const opt = Array.from(supEl.options).find(o => o.value === String(snap.supplier_id));
+                        if (opt) supLabel = ' | Supplier: ' + opt.textContent.trim();
+                    }
+                    const meta = document.getElementById('poDraftRecoveryMeta');
+                    const banner = document.getElementById('poDraftRecoveryBanner');
+                    if (meta && banner) {
+                        meta.textContent = `${snap.items.length} item(s)${supLabel}${timeStr ? ' (saved ' + timeStr + ')' : ''}`;
+                        banner.classList.remove('d-none');
+                        banner.classList.add('d-flex');
+                    }
+                }
+            }
+        } catch (e) {}
+    }
+
+    window.addEventListener('beforeunload', savePoLocalBackupNow);
+    window.addEventListener('dms:session-expired', savePoLocalBackupNow);
+});
 </script>
 
 <?php

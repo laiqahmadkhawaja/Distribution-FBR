@@ -56,7 +56,20 @@ if (session_status() === PHP_SESSION_NONE) {
     ini_set('session.gc_maxlifetime', (string)$lifetime);
     ini_set('session.use_strict_mode', '1');
     ini_set('session.use_only_cookies', '1');
-    
+
+    // Keep sessions in an app-private directory when writable so shared-host /tmp GC never wipes active sessions after 24 min
+    $dmsSessionDir = STORAGE_PATH . DIRECTORY_SEPARATOR . 'sessions';
+    if (!is_dir($dmsSessionDir)) {
+        @mkdir($dmsSessionDir, 0750, true);
+    }
+    if (is_dir($dmsSessionDir) && is_writable($dmsSessionDir)) {
+        @session_save_path($dmsSessionDir);
+        $htaccessPath = $dmsSessionDir . DIRECTORY_SEPARATOR . '.htaccess';
+        if (!file_exists($htaccessPath)) {
+            @file_put_contents($htaccessPath, "Require all denied\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n");
+        }
+    }
+
     $isSecure = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (isset($_SERVER['SERVER_PORT']) && $_SERVER['SERVER_PORT'] == 443);
     
     session_set_cookie_params([
